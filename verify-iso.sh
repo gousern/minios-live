@@ -48,10 +48,23 @@ for k in "${!TARGETS[@]}"; do
 done
 
 echo "== 4b. 各层 dpkg status (查语言包) =="
-while read -r m; do
+# 两种模块格式都要认：
+#   legacy  : var/lib/dpkg/status            (整份 deb822)
+#   format-1: var/lib/dpkg/status.d/records/ (DECOMPOSE_DPKG_STATUS=true，
+#             每个文件名是 Package:Architecture 的 sha256，内容是一份完整记录；
+#             removed/ 是被本层删除的旧记录，不算在装，故不读)
+mapfile -t ST_LEGACY < <(grep -P "\tvar/lib/dpkg/status$" "$WORK/index" | cut -f1 | sort -u)
+mapfile -t ST_FMT1 < <(grep -P "\tvar/lib/dpkg/status\.d/records/" "$WORK/index" | cut -f1 | sort -u)
+echo "     带包状态的模块: legacy ${#ST_LEGACY[@]} 个, format-1 ${#ST_FMT1[@]} 个"
+for m in "${ST_LEGACY[@]}"; do
   unsquashfs -f -d "$WORK/st.$m" "$WORK/iso/minios/$m" var/lib/dpkg/status >/dev/null 2>&1 || true
-done < <(grep -P "\tvar/lib/dpkg/status$" "$WORK/index" | cut -f1)
-cat "$WORK"/st.*/var/lib/dpkg/status 2>/dev/null | grep -E '^Package: firefox-esr-l10n-' \
+done
+for m in "${ST_FMT1[@]}"; do
+  unsquashfs -f -d "$WORK/st.$m" "$WORK/iso/minios/$m" var/lib/dpkg/status.d/records >/dev/null 2>&1 || true
+done
+{ cat "$WORK"/st.*/var/lib/dpkg/status 2>/dev/null
+  cat "$WORK"/st.*/var/lib/dpkg/status.d/records/* 2>/dev/null; } \
+  | grep -E '^Package: firefox-esr-l10n-' \
   | sed 's/^Package: //' | sort -u >"$WORK/l10n.list"
 echo "     镜像里的 firefox 语言包: $(tr '\n' ' ' <"$WORK/l10n.list")"
 
@@ -169,6 +182,9 @@ if [ -f "$XD" ]; then
 else echo "  [FAIL] xfce4-desktop.xml 不在镜像里"; fail=$((fail+1)); fi
 
 echo "-- 10-firefox: 语言包 (只留英语+中文) --"
+# 先确保真的扫到了包状态（两种格式至少一种），否则下面的断言会因为数据源为空而误报
+echo "     dpkg 状态来源: legacy=${#ST_LEGACY[@]} format-1=${#ST_FMT1[@]} l10n 条目=$(wc -l <"$WORK/l10n.list")"
+chk "至少读到一个 dpkg 状态来源" test "$(( ${#ST_LEGACY[@]} + ${#ST_FMT1[@]} ))" -gt 0
 chk "含中文繁体 firefox-esr-l10n-zh-tw" grep -qx "firefox-esr-l10n-zh-tw" "$WORK/l10n.list"
 chk "含中文简体 firefox-esr-l10n-zh-cn" grep -qx "firefox-esr-l10n-zh-cn" "$WORK/l10n.list"
 chk "旧 7 个 (de/es/fr/it/pt/ru/id) 已移除" \
