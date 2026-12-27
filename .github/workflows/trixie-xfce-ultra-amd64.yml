@@ -71,4 +71,4 @@ jobs:
       - name: Upload Release Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash minios-live/.github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts
+        run: bash .github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts

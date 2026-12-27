@@ -98,4 +98,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # 超 2 GiB 的 ISO 拆成 <file>.part.NN 再上传，附 <file>.reassembly.txt
-        run: bash minios-live/.github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts
+        run: bash .github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts
