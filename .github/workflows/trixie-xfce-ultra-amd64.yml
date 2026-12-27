@@ -57,23 +57,13 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    if: startsWith(github.event.inputs.tag, 'v')
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: ./artifacts
 
-      - name: Set Release Tag Name
-        id: set_tag
-        run: echo "tag_name=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-
       - name: Upload Release Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          repo=${{ github.repository }}
-          tag_name=${{ steps.set_tag.outputs.tag_name }}
-          for artifact_dir in ./artifacts/*; do
-            for artifact in "$artifact_dir"/*; do
-              gh release upload "$tag_name" "$artifact" --repo "$repo" --clobber
-            done
-          done
+        run: bash minios-live/.github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts

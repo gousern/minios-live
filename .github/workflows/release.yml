@@ -70,7 +70,9 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'trixie-xfce-toolbox-amd64.yml',
-              ref: 'master',
+              // 用触发本 workflow 的 ref（release tag），而不是写死的 master：
+              // 合并后的 workflow/上传脚本必须来自发布所用的那个 ref。
+              ref: '${{ github.ref }}',
               inputs: {
                 tag: '${{ needs.release.outputs.tag_name }}'
               }

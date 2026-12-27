@@ -73,4 +73,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+        run: bash .github/scripts/upload-release-assets.sh "$TAG" "$GITHUB_REPOSITORY" artifacts
