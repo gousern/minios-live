@@ -16,13 +16,22 @@ jobs:
         git clone --depth 1 --branch ${{ github.event.inputs.tag }} ${{ github.server_url }}/${{ github.repository }}.git
         cd minios-live
 
+    - name: Enable MiniOS repository (host build tools)
+      run: |
+        # build.conf 預設 DECOMPOSE_DPKG_STATUS=true，構建前 require_host_dpkg_state
+        # 需要本機 minios-dpkg-state；上游 build-trixie-iso.yml 同樣假設此 repo 可用
+        sudo install -d -m 0755 /etc/apt/keyrings
+        sudo curl -fsSL -o /etc/apt/keyrings/minios-linux.asc http://deb.minios.dev/minios-linux.asc
+        echo "deb [signed-by=/etc/apt/keyrings/minios-linux.asc] http://deb.minios.dev/debian/ generic main contrib non-free" | sudo tee /etc/apt/sources.list.d/minios.list >/dev/null
+
     - name: Install dependencies
       run: |
         sudo apt-get update
         sudo apt-get install -y \
           sudo binutils debootstrap squashfs-tools xz-utils lz4 zstd \
           xorriso mtools rsync grub-common gettext \
-          dosfstools curl
+          dosfstools curl \
+          jq file python3 xmlstarlet minios-dpkg-state
 
     - name: Run build - Debian 13 XFCE Ultra amd64
       run: |

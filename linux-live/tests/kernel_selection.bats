@@ -144,7 +144,7 @@ make_grub_module_fixture() {
         >"${work}/image/minios/boot/grub/i386-efi/modinfo.sh"
 }
 
-@test "automatic Trixie i386 selection uses tracked Bookworm kernel" {
+@test "automatic Trixie i386 selection overrides the distribution provider" {
     DISTRIBUTION=trixie
     DISTRIBUTION_PROFILE=debian
     DISTRIBUTION_ARCH=i386
@@ -158,12 +158,62 @@ make_grub_module_fixture() {
 
     resolve_kernel_selection
 
-    [ "${KERNEL_SOURCE_SUITE}" = bookworm ]
+    [ "${KERNEL_PROVIDER}" = minios ]
+    [ "${KERNEL_SOURCE_SUITE}" = trixie ]
     [ "${KERNEL_ARCH}" = 686 ]
     [ "${KERNEL_APT_ARCH}" = i386 ]
-    [ "${KERNEL_METAPACKAGE}" = linux-image-686 ]
-    [ "${KERNEL_REQUEST}" = linux-image-686:i386 ]
-    [ "${KERNEL_UPDATE_POLICY}" = track ]
+    [ "${KERNEL_METAPACKAGE}" = linux-image-6.12-mos-686 ]
+    [ "${KERNEL_REQUEST}" = linux-image-6.12-mos-686 ]
+    [ "${KERNEL_UPDATE_POLICY}" = frozen ]
+    [ "${KERNEL_PACKAGE_VERSION}" = "" ]
+    [ "${KERNEL_SNAPSHOT_DATE}" = "" ]
+}
+
+@test "automatic Trixie-based i386 selection overrides saved distribution defaults for both flavours" {
+    local suite flavour
+    for suite in trixie excalibur; do
+        for flavour in 686 686-pae; do
+            DISTRIBUTION="${suite}"
+            DISTRIBUTION_PROFILE=debian
+            [ "${suite}" != excalibur ] || DISTRIBUTION_PROFILE=devuan
+            DISTRIBUTION_ARCH=i386
+            DEFAULT_KERNEL_ARCH="${flavour}"
+            KERNEL_PROVIDER=distribution
+            KERNEL_AUTO_SELECT=true
+
+            resolve_kernel_selection
+
+            [ "${KERNEL_PROVIDER}" = minios ]
+            [ "${KERNEL_SOURCE_SUITE}" = trixie ]
+            [ "${KERNEL_APT_ARCH}" = i386 ]
+            [ "${KERNEL_METAPACKAGE}" = "linux-image-6.12-mos-${flavour}" ]
+            [ "${KERNEL_UPDATE_POLICY}" = frozen ]
+        done
+    done
+}
+
+@test "automatic distribution selection remains available for Trixie amd64 and Bookworm i386" {
+    local target
+    for target in trixie bookworm; do
+        DISTRIBUTION="${target}"
+        DISTRIBUTION_PROFILE=debian
+        if [ "${target}" = trixie ]; then
+            DISTRIBUTION_ARCH=amd64
+            DEFAULT_KERNEL_ARCH=amd64
+        else
+            DISTRIBUTION_ARCH=i386
+            DEFAULT_KERNEL_ARCH=686
+        fi
+        KERNEL_PROVIDER=distribution
+        KERNEL_AUTO_SELECT=true
+
+        resolve_kernel_selection
+
+        [ "${KERNEL_PROVIDER}" = distribution ]
+        [ "${KERNEL_SOURCE_SUITE}" = "${target}" ]
+        [ "${KERNEL_METAPACKAGE}" = "linux-image-${DEFAULT_KERNEL_ARCH}" ]
+        [ "${KERNEL_UPDATE_POLICY}" = track ]
+    done
 }
 
 @test "automatic i386-pae compatibility mapping selects Bookworm PAE" {
@@ -299,6 +349,80 @@ EOF
     [ "${status}" -eq 0 ]
     [[ "${output}" == *'"kernel": {"distribution": "trixie", "version": "6.12-test", "package_architecture": "amd64"}'* ]]
     [[ "${output}" != *'"provider"'* ]]
+}
+
+@test "MiniOS metadata uses the cached exact installed image archive" {
+    local acquire="${LIVE_ROOT}/scripts/01-kernel/acquire"
+    local body package="${BATS_TEST_TMPDIR}/package"
+    mkdir -p "${package}/DEBIAN" "${BATS_TEST_TMPDIR}/downloads"
+    cat >"${package}/DEBIAN/control" <<'EOF'
+Package: linux-image-6.12.105-mos-686
+Version: 6.12.105-1+mos1
+Architecture: i386
+Maintainer: MiniOS <team@minios.dev>
+Description: Test MiniOS image
+EOF
+    dpkg-deb --build "${package}" "${BATS_TEST_TMPDIR}/image.deb"
+    body="$(awk '/^use_installed_minios_kernel\(\)/,/^}/' "${acquire}")"
+
+    run env WORK="${BATS_TEST_TMPDIR}" DOWNLOAD_DIR="${BATS_TEST_TMPDIR}/downloads" \
+        KERNEL_PROVIDER=minios KERNEL_UPDATE_POLICY=frozen KERNEL_APT_ARCH=i386 \
+        bash -euc '
+            fail() { printf "%s\n" "$*" >&2; exit 1; }
+            find() {
+                if [ "$1" = /boot ]; then
+                    printf "/boot/vmlinuz-6.12.105-mos-686\n"
+                else
+                    printf "%s/image.deb\n" "${WORK}"
+                fi
+            }
+            dpkg-query() { printf "6.12.105-1+mos1\ti386\tinstalled\n"; }
+            apt-get() { exit 99; }
+            eval "$1"
+            use_installed_minios_kernel
+        ' bash "${body}"
+
+    [ "${status}" -eq 0 ]
+    cmp "${BATS_TEST_TMPDIR}/image.deb" "${BATS_TEST_TMPDIR}/downloads/image.deb"
+}
+
+@test "MiniOS metadata downloads the installed ABI and version instead of the moving meta" {
+    local acquire="${LIVE_ROOT}/scripts/01-kernel/acquire"
+    local body
+    body="$(awk '/^use_installed_minios_kernel\(\)/,/^}/' "${acquire}")"
+    mkdir -p "${BATS_TEST_TMPDIR}/downloads"
+
+    run env DOWNLOAD_DIR="${BATS_TEST_TMPDIR}/downloads" \
+        KERNEL_PROVIDER=minios KERNEL_UPDATE_POLICY=frozen KERNEL_APT_ARCH=amd64 \
+        bash -euc '
+            fail() { printf "%s\n" "$*" >&2; exit 1; }
+            find() { [ "$1" != /boot ] || printf "/boot/vmlinuz-6.12.105-mos-amd64\n"; }
+            dpkg-query() { printf "6.12.105-1+mos1\tamd64\tinstalled\n"; }
+            apt-get() { printf "%s\n" "$@"; }
+            eval "$1"
+            use_installed_minios_kernel
+        ' bash "${body}"
+
+    [ "${status}" -eq 0 ]
+    [ "${output}" = $'download\nlinux-image-6.12.105-mos-amd64:amd64=6.12.105-1+mos1' ]
+}
+
+@test "MiniOS metadata rejects a different installed package architecture" {
+    local acquire="${LIVE_ROOT}/scripts/01-kernel/acquire"
+    local body
+    body="$(awk '/^use_installed_minios_kernel\(\)/,/^}/' "${acquire}")"
+
+    run env KERNEL_PROVIDER=minios KERNEL_UPDATE_POLICY=frozen KERNEL_APT_ARCH=i386 \
+        bash -euc '
+            fail() { printf "%s\n" "$*" >&2; exit 1; }
+            find() { printf "/boot/vmlinuz-6.12.105-mos-686\n"; }
+            dpkg-query() { printf "6.12.105-1+mos1\tamd64\tinstalled\n"; }
+            eval "$1"
+            use_installed_minios_kernel
+        ' bash "${body}"
+
+    [ "${status}" -ne 0 ]
+    [[ "${output}" == *"Matching installed MiniOS image package is unavailable"* ]]
 }
 
 @test "kernel release series parser selects Linux 6.12 exactly" {
@@ -546,6 +670,7 @@ EOF
     cp "${LIVE_ROOT}/bootfiles/boot/grub/i386-pc/boot_hybrid.img" \
         "${WORK_DIR}/image/minios/boot/grub/i386-pc/"
     truncate -s 2048 "${WORK_DIR}/image/minios/boot/grub/i386-pc/eltorito.img"
+    : >"${WORK_DIR}/image/minios/config.conf"
     build_efi_images
 
     CONTAINER=false
@@ -586,9 +711,9 @@ EOF
 
     [ "${DEBIAN_X64_SUITE}" = trixie ]
     [ "${DEBIAN_X64_GRUB_VERSION}" = 2.12 ]
-    [[ "${DEBIAN_X64_GRUB_URL}" == *grub-efi-amd64-signed_1+2.12*deb13u2_amd64.deb ]]
-    [ "${DEBIAN_X64_GRUB_MODULES_VERSION}" = 2.12-9+deb13u2 ]
-    [[ "${DEBIAN_X64_GRUB_MODULES_URL}" == *grub-efi-amd64-bin_2.12-9+deb13u2_amd64.deb ]]
+    [[ "${DEBIAN_X64_GRUB_URL}" == *grub-efi-amd64-signed_1+2.12*deb13u4_amd64.deb ]]
+    [ "${DEBIAN_X64_GRUB_MODULES_VERSION}" = 2.12-9+deb13u4 ]
+    [[ "${DEBIAN_X64_GRUB_MODULES_URL}" == *grub-efi-amd64-bin_2.12-9+deb13u4_amd64.deb ]]
     [ "${DEBIAN_IA32_SUITE}" = bookworm ]
     [ "${DEBIAN_IA32_GRUB_VERSION}" = 2.06 ]
     [[ "${DEBIAN_IA32_GRUB_URL}" == *grub-efi-ia32-signed_1+2.06*deb12u2_i386.deb ]]
@@ -770,6 +895,7 @@ EOF
     touch "${BUILD_SCRIPTS_DIR}/minioslib"
     current_process() { :; }
     copy_build_scripts() { :; }
+    validate_cached_module_dpkg_status() { :; }
     information() { :; }
     overlay_cleanup() { return 1; }
 
@@ -795,6 +921,7 @@ EOF
     printf '%s\n' 'PACKAGE_VARIANT=standard' >"${environment}/05-apps/skip_conditions.conf"
     current_process() { :; }
     copy_build_scripts() { :; }
+    validate_cached_module_dpkg_status() { :; }
     information() { :; }
     overlay_cleanup() { return 1; }
 

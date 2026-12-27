@@ -164,6 +164,20 @@ close_owned_crypt() {
    return "$STATUS"
 }
 
+luks_layer_available() {
+   local MARKER
+   command -v cryptsetup >/dev/null 2>&1 || return 1
+   for MARKER in ${MINIOS_CRYPT_MARKERS:-/etc/minios-initramfs-crypt /run/initramfs/etc/minios-initramfs-crypt}; do
+      [ -f "$MARKER" ] || continue
+      grep -qx 'luks-layer-v1' "$MARKER" 2>/dev/null && return 0
+   done
+   return 1
+}
+
+luks_mapper_ready() {
+   [ -b "/dev/mapper/$1" ]
+}
+
 echolog() {
    echo "$@"
    log "$@"
@@ -196,51 +210,65 @@ fatal() {
    echolog "Something went wrong and we can't continue. This should never happen."
    echolog "Please reboot your computer with Ctrl+Alt+Delete ..."
    echolog
-   setsid sh -c 'exec sh < /dev/tty1 >/dev/tty1 2>&1'
+   while :; do
+      setsid sh -c 'exec sh < /dev/tty1 >/dev/tty1 2>&1'
+      sleep 1
+   done
 }
 
 # get value of commandline parameter $1
 # $1 = parameter to search for
 #
 cmdline_value() {
-   cat /proc/cmdline | egrep -o "(^|[[:space:]])$1=[^[:space:]]+" | tr -d " " | cut -d "=" -f 2- | tail -n 1
+   cat "${MINIOS_CMDLINE_FILE:-/proc/cmdline}" | egrep -o "(^|[[:space:]])$1=[^[:space:]]+" | tr -d " " | cut -d "=" -f 2- | tail -n 1
 }
 
 boot_console_mirror_start() {
-   local CMDLINE TTY0 TTYS0
+   local CMDLINE LOG_DIR TTY0 TTYS0
    CMDLINE="${MINIOS_BOOT_CMDLINE:-$(cat /proc/cmdline 2>/dev/null)}"
    TTY0="${MINIOS_CONSOLE_TTY0:-/dev/tty0}"
    TTYS0="${MINIOS_CONSOLE_TTYS0:-/dev/ttyS0}"
-
-   case " $CMDLINE " in
-   *" console=tty0 "*) ;;
-   *) return 0 ;;
-   esac
-   case " $CMDLINE " in
-   *" console=ttyS0,"*) ;;
-   *) return 0 ;;
-   esac
+   BOOT_CONSOLE_LOG="${MINIOS_INITRD_LOG:-/var/log/initrd.log}"
 
    command -v tee >/dev/null 2>&1 || return 0
-   [ -c "$TTY0" ] && [ -c "$TTYS0" ] || return 0
+   LOG_DIR=${BOOT_CONSOLE_LOG%/*}
+   [ "$LOG_DIR" != "$BOOT_CONSOLE_LOG" ] || LOG_DIR=.
+   mkdir -p "$LOG_DIR" 2>/dev/null || return 0
 
    BOOT_CONSOLE_MIRROR_FIFO="${MINIOS_CONSOLE_FIFO:-/dev/.minios-console-log}"
    rm -f "$BOOT_CONSOLE_MIRROR_FIFO"
    mkfifo "$BOOT_CONSOLE_MIRROR_FIFO" || return 0
 
    exec 7>&1 8>&2
-   tee "$TTY0" "$TTYS0" <"$BOOT_CONSOLE_MIRROR_FIFO" >/dev/null 7>&- 8>&- &
+   case " $CMDLINE " in
+   *" console=tty0 "*" console=ttyS0,"*)
+      if [ -c "$TTY0" ] && [ -c "$TTYS0" ]; then
+         tee "$BOOT_CONSOLE_LOG" "$TTY0" "$TTYS0" \
+            <"$BOOT_CONSOLE_MIRROR_FIFO" >/dev/null 7>&- 8>&- &
+      else
+         tee "$BOOT_CONSOLE_LOG" <"$BOOT_CONSOLE_MIRROR_FIFO" >&7 2>&8 7>&- 8>&- &
+      fi
+      ;;
+   *)
+      tee "$BOOT_CONSOLE_LOG" <"$BOOT_CONSOLE_MIRROR_FIFO" >&7 2>&8 7>&- 8>&- &
+      ;;
+   esac
    BOOT_CONSOLE_MIRROR_PID=$!
    exec >"$BOOT_CONSOLE_MIRROR_FIFO" 2>&1
 }
 
 boot_console_mirror_stop() {
+   local TARGET_ROOT="${1:-}"
    [ -n "$BOOT_CONSOLE_MIRROR_PID" ] || return 0
 
    exec 1>&7 2>&8
    exec 7>&- 8>&-
    wait "$BOOT_CONSOLE_MIRROR_PID"
    rm -f "$BOOT_CONSOLE_MIRROR_FIFO"
+   if [ -n "$TARGET_ROOT" ] && [ -f "$BOOT_CONSOLE_LOG" ]; then
+      mkdir -p "$TARGET_ROOT/run/initramfs/var/log" 2>/dev/null &&
+         cp -a "$BOOT_CONSOLE_LOG" "$TARGET_ROOT/run/initramfs/var/log/initrd.log" 2>/dev/null || true
+   fi
    BOOT_CONSOLE_MIRROR_PID=
    BOOT_CONSOLE_MIRROR_FIFO=
 }
@@ -418,6 +446,21 @@ init_zram() {
    fi
 }
 
+secure_boot_enabled() {
+   local EFIVARS VAR VALUE
+   EFIVARS="${MINIOS_EFIVARS_DIR:-/sys/firmware/efi/efivars}"
+   VAR="$EFIVARS/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
+   if [ -z "${MINIOS_EFIVARS_DIR:-}" ] && [ ! -r "$VAR" ] && [ -d /sys/firmware/efi ]; then
+      mkdir -p "$EFIVARS" 2>/dev/null || true
+      modprobe efivarfs 2>/dev/null || true
+      mount -t efivarfs efivarfs "$EFIVARS" 2>/dev/null || true
+   fi
+   [ -r "$VAR" ] || return 1
+   VALUE=$(dd if="$VAR" bs=1 skip=4 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \n')
+   [ "$VALUE" = 1 ]
+}
+
 aufs_is_supported() {
    cat /proc/filesystems | grep aufs >/dev/null 2>&1
 }
@@ -450,12 +493,21 @@ overlay_mount_options() {
    esac
 }
 
-load_aufs_module() {
-   modprobe aufs 2>/dev/null || modprobe aufs-ng 2>/dev/null
-}
-
 aufs_ng_is_loaded() {
    [ -d "${MINIOS_SYS_MODULE:-/sys/module}/aufs_ng" ]
+}
+
+aufs_is_usable() {
+   aufs_is_supported || return 1
+   if secure_boot_enabled && aufs_ng_is_loaded; then
+      return 1
+   fi
+   return 0
+}
+
+load_aufs_module() {
+   secure_boot_enabled && return 1
+   modprobe aufs 2>/dev/null || modprobe aufs-ng 2>/dev/null
 }
 
 mount_aufs_union() {
@@ -548,18 +600,13 @@ install_aufs_runtime_inventory() {
 # Detect which union filesystem to use
 # Can be overridden with union= kernel parameter
 #
-# Default: AUFS when the kernel can carry it, OverlayFS otherwise.
-# Both the GRUB and the SYSLINUX menu pass union= explicitly, so this
-# default only decides the outcome for kernel command lines that come
-# from somewhere else (installed systems, manual boots).
-#
 get_union_fs() {
    local UNION_PARAM=$(cmdline_value union)
 
    if [ -n "$UNION_PARAM" ]; then
       case "$UNION_PARAM" in
       aufs)
-         if aufs_is_supported >/dev/null; then
+         if aufs_is_usable >/dev/null; then
             echo "aufs"
             return
          else
@@ -587,7 +634,7 @@ get_union_fs() {
       esac
    fi
 
-   if aufs_is_supported >/dev/null; then
+   if aufs_is_usable >/dev/null; then
       echo "aufs"
    else
       echo "overlayfs"
@@ -618,17 +665,19 @@ init_union_modules() {
    local UNION_PARAM=$(cmdline_value union)
 
     if [ "$UNION_PARAM" = "aufs" ]; then
-       load_aufs_module
-       if ! aufs_is_supported >/dev/null; then
+       if secure_boot_enabled; then
+          echo "Secure Boot disables the unsigned aufs-ng module; using OverlayFS." >&2
+       fi
+       load_aufs_module || true
+       if ! aufs_is_usable >/dev/null; then
           modprobe overlay 2>/dev/null
        fi
    elif [ "$UNION_PARAM" = "overlayfs" ]; then
       modprobe overlay 2>/dev/null
-   else
-      # No union= parameter: AUFS has priority, OverlayFS is the fallback.
-      load_aufs_module
-      if ! aufs_is_supported >/dev/null; then
-         modprobe overlay 2>/dev/null
+    else
+       load_aufs_module || true
+       if ! aufs_is_usable >/dev/null; then
+          modprobe overlay 2>/dev/null
       fi
    fi
    refresh_devs
@@ -644,6 +693,7 @@ init_union() {
    mkdir -p "$1"
    mkdir -p "$2"
 
+   local RESULT=0
    local UNION_TYPE=$(get_union_fs)
    local UNION_PARAM=$(cmdline_value union)
 
@@ -651,24 +701,59 @@ init_union() {
        echo_white_star
        echo "Setting up empty union using aufs"
        [ -n "$UNION_PARAM" ] && [ "$UNION_PARAM" = "aufs" ] && echo "(forced by union=$UNION_PARAM parameter)"
-      mount_aufs_union "$1" "$2"
+       mount_aufs_union "$1" "$2" || RESULT=$?
    else
       echo_white_star
       echo "Setting up union using overlayfs"
       [ -n "$UNION_PARAM" ] && [ "$UNION_PARAM" = "overlayfs" ] && echo "(forced by union=$UNION_PARAM parameter)"
       mkdir -p "$1/changes"
-      mkdir -p "$1/workdir"
-      local LOWERDIR OPTIONS
-      LOWERDIR=$(find "$3" -mindepth 1 -maxdepth 1 | sortmod | tac | tr '\n' ':' | sed -r 's/:$//')
-      # An overlay union with no lower layers is not a union, it is a bare
-      # tmpfs root: refuse it here rather than boot a hollow system.
-      if [ -z "$LOWERDIR" ]; then
-         echo "No squashfs bundles found in $3; cannot build the overlay union"
-         return 1
+       mkdir -p "$1/workdir"
+       local LOWERDIR OPTIONS
+       LOWERDIR=$(find "$3" -mindepth 1 -maxdepth 1 | sortmod | tac | tr '\n' ':' | sed -r 's/:$//')
+       # An overlay union with no lower layers is not a union, it is a bare
+       # tmpfs root: refuse it here rather than boot a hollow system.
+       if [ -z "$LOWERDIR" ]; then
+          echo "No squashfs bundles found in $3; cannot build the overlay union"
+          RESULT=1
+       else
+          echo "* union layers: $(printf '%s' "$LOWERDIR" | awk -F: '{print NF}')"
+          OPTIONS=$(overlay_mount_options "$1" "$LOWERDIR") || RESULT=$?
+          [ "$RESULT" -eq 0 ] && mount -t overlay overlay -o "$OPTIONS" "$2" || RESULT=$?
+       fi
+   fi
+   [ "$RESULT" = 0 ] && return 0
+   [ "${MINIOS_VENTOY_PERSISTENCE:-}" = true ] || return "$RESULT"
+   ventoy_perch_unwind "$1" "Cannot use the Ventoy persistent upper; continuing in memory." || return 1
+   init_union "$MINIOS_VENTOY_RAM_CHANGES" "$2" "$3"
+}
+
+# Finish the union before publishing persistence authority.
+# $1 = changes directory  $2 = union directory  $3 = bundles directory
+complete_union() {
+   local CHANGES="$1" UNION_ROOT="$2" BUNDLES="$3" RETRY=false
+   if ! union_append_bundles "$BUNDLES" "$UNION_ROOT"; then
+      if [ "${MINIOS_VENTOY_PERSISTENCE:-}" = true ]; then
+         RETRY=true
+      else
+         perch_state_abort "Cannot complete the root union; continuing with available bundles."
       fi
-      echo "* union layers: $(printf '%s' "$LOWERDIR" | awk -F: '{print NF}')"
-      OPTIONS=$(overlay_mount_options "$1" "$LOWERDIR") || return 1
-      mount -t overlay overlay -o "$OPTIONS" "$2"
+   fi
+   if [ "$RETRY" != true ]; then
+      if ! publish_union_branch_inventory "$CHANGES" "$BUNDLES" ||
+         ! normalize_module_whiteouts "$UNION_ROOT"; then
+         [ "${MINIOS_VENTOY_PERSISTENCE:-}" = true ] || return 1
+         RETRY=true
+      elif ! perch_state_commit "$UNION_ROOT" && [ "${MINIOS_VENTOY_PERSISTENCE:-}" = true ]; then
+         RETRY=true
+      fi
+   fi
+   if [ "$RETRY" = true ]; then
+      umount "$UNION_ROOT" 2>/dev/null || umount -l "$UNION_ROOT" || return 1
+      ventoy_perch_unwind "$CHANGES" "Cannot complete Ventoy persistence activation; continuing in memory." || return 1
+      init_union "$MINIOS_VENTOY_RAM_CHANGES" "$UNION_ROOT" "$BUNDLES" || return 1
+      union_append_bundles "$BUNDLES" "$UNION_ROOT" || return 1
+      publish_union_branch_inventory "$MINIOS_VENTOY_RAM_CHANGES" "$BUNDLES" || return 1
+      normalize_module_whiteouts "$UNION_ROOT" || return 1
    fi
 }
 
@@ -771,7 +856,7 @@ fs_options() {
       echo -n "-t $1 "
    fi
 
-   echo -n "-o $ACCESS"
+   echo -n "-o $ACCESS,noatime"
 
    if [ "$1" = "vfat" ]; then
       echo ",umask=000,check=s,shortname=mixed,iocharset=utf8"
@@ -1022,11 +1107,23 @@ ask_disk() {
 #
 find_data_try() {
    debug_log "find_data_try" "$*"
-   local DRIVE FS FROM OPTIONS MOUNT
+   local DRIVE FS FROM OPTIONS MOUNT PREFERRED ISOLOOP
+
+   # Without from=, try the bootuuid device before scanning other disks.
+   PREFERRED=""
+   if [ -n "${3:-}" ]; then
+      PREFERRED=$(blkid -U "$3" 2>/dev/null) || PREFERRED=""
+      if [ -z "$PREFERRED" ] && [ "${4:-}" = wait ] && [ ! -b /dev/mapper/ventoy ]; then return 0; fi
+   fi
 
    mkdir -p "$1"
 
-   blkid /dev/sd* /dev/hd* /dev/vd* /dev/xvd* /dev/nvme* /dev/mmcblk* /dev/sr* /dev/mapper/* /dev/dm-* /dev/nbd* /dev/md* /dev/rbd* 2>/dev/null | sort | cut -d: -f 1 | while read DRIVE; do
+   (
+      # The Ventoy data partition may contain replacements, not a full system.
+      [ ! -b /dev/mapper/ventoy ] || echo /dev/mapper/ventoy
+      [ -z "$PREFERRED" ] || printf '%s\n' "$PREFERRED"
+      blkid /dev/sd* /dev/hd* /dev/vd* /dev/xvd* /dev/nvme* /dev/mmcblk* /dev/sr* /dev/mapper/* /dev/dm-* /dev/nbd* /dev/md* /dev/rbd* 2>/dev/null | sort | cut -d: -f 1
+   ) | awk '!seen[$0]++' | while read DRIVE; do
       FROM="$2"
 
       # supported syntax is even like from=/dev/sr0/livekitname. It is not so much
@@ -1050,35 +1147,40 @@ find_data_try() {
       OPTIONS="$(fs_options "$FS" ro)"
       MOUNT="$(mount_command "$FS")"
 
-      $MOUNT "$DRIVE" "$1" $OPTIONS 2>/dev/null
+      # Mounting ISO9660 directly on the whole disk claims its partitions too.
+      # A read-only loop leaves the sibling persistence partition mountable.
+      ISOLOOP=""
+      if [ "$FS" = iso9660 ] && [ "$(lsblk -dno type "$DRIVE" 2>/dev/null)" = disk ]; then
+         ISOLOOP=$(losetup -f) && losetup -r "$ISOLOOP" "$DRIVE" || continue
+      fi
+      if ! $MOUNT "${ISOLOOP:-$DRIVE}" "$1" $OPTIONS 2>/dev/null; then
+         [ -z "$ISOLOOP" ] || losetup -d "$ISOLOOP"
+         continue
+      fi
+      # Detach on the final unmount, including unsuccessful discovery probes.
+      [ -z "$ISOLOOP" ] || losetup -d "$ISOLOOP"
 
       # if the FROM parameter is actual file, mount it again as loop (eg. iso)
       if [ -f "$1/$FROM" ]; then
          mkdir -p "$1/../iso"
-         mount -o loop,ro "$1/$FROM" "$1/../iso" 2>/dev/null
+         if ! mount -t iso9660 -o loop,ro "$1/$FROM" "$1/../iso" 2>/dev/null; then
+            umount "$1" 2>/dev/null
+            continue
+         fi
          FROM="../iso/$LIVEKITNAME"
       fi
 
       # search for bundles in the mounted directory
       if [ "$(find "$1/$FROM" -maxdepth 1 -name "*.$BEXT" 2>/dev/null)" != "" ]; then
          # we found at least one bundle/module here
-         data_mount_make_writable "$DRIVE" "$1" "$FS" || true
+         [ "$FS" = iso9660 ] || data_mount_make_writable "$DRIVE" "$1" "$FS" || true
          echo "$FROM" >/var/log/from.log
          echo "$1/$FROM" | tr -s "/" | sed -r "s:/[^/]+/[.][.]/:/:g"
          return
       fi
 
-      # search for bundles in modules directory
-      if [ "$(find "$1/$FROM/modules" -maxdepth 1 -name "*.$BEXT" 2>/dev/null)" != "" ]; then
-         # we found at least one bundle/module here
-         data_mount_make_writable "$DRIVE" "$1" "$FS" || true
-         echo "$1/$FROM" | tr -s "/" | sed -r "s:/[^/]+/[.][.]/:/:g"
-         echo "$FROM" >/var/log/from.log
-         return
-      fi
-
-      # unmount twice, since there could be mounted ISO as loop too. If not, it doesn't hurt
-      umount "$1" 2>/dev/null
+      # Unmount the ISO before the partition that holds it.
+      [ "$FROM" != "../iso/$LIVEKITNAME" ] || umount "$1/../iso" 2>/dev/null
       umount "$1" 2>/dev/null
    done
 }
@@ -1090,7 +1192,7 @@ find_data_try() {
 #
 find_data() {
    debug_log "find_data" "$*"
-   local DATA FROM TIMEOUT
+   local DATA FROM TIMEOUT BOOTUUID WAIT
 
    FROM="$(cmdline_value from)"
 
@@ -1106,6 +1208,11 @@ find_data() {
       return
    fi
 
+   BOOTUUID=""
+   if [ -z "$FROM" ]; then
+      BOOTUUID=$(cmdline_value bootuuid)
+      case "$BOOTUUID" in *[!a-zA-Z0-9-]*|-*) BOOTUUID="" ;; esac
+   fi
    # If user wants to get asked, ask and periodically update list of devices
    # boot parameter specified as from=askdisk or from=askdisk/directory/where/system/is/installed
    FROM=$(ask_disk "$FROM" from)
@@ -1118,7 +1225,10 @@ find_data() {
    for TIMEOUT in $(seq 1 $1); do
       echo -n "." >&2 >/dev/tty1
       refresh_devs
-      DATA="$(find_data_try "$2" "$FROM")"
+      # Wait briefly for the bootuuid device, then try other disks in case the UUID is stale.
+      WAIT=""
+      if [ "$TIMEOUT" -le 3 ] && [ "$TIMEOUT" -lt "$1" ]; then WAIT=wait; fi
+      DATA="$(find_data_try "$2" "$FROM" "$BOOTUUID" "$WAIT")"
       if [ "$DATA" != "" ]; then
          echo "" >&2 >/dev/tty1
          # Use df to get device for DATA path, fallback to mounted_device for mount point
@@ -1131,6 +1241,21 @@ find_data() {
       sleep 1
    done
    echo "" >&2 >/dev/tty1
+}
+
+# Print the live data directory as it will appear after boot.
+# With toram this can be the RAM copy; from= alone can't tell us that.
+runtime_data_path() {
+   local TREE
+   [ -d "$1" ] || return 1
+   TREE=$(readlink -f "$1") || return 1
+   case "$TREE" in *'
+'*) return 1 ;; esac
+   case "$TREE" in
+      "$MEMORY/data"|"$MEMORY/data/"*|"$MEMORY/iso"|"$MEMORY/iso/"*|"$MEMORY/toram")
+         printf '/run/initramfs/memory%s\n' "${TREE#"$MEMORY"}" ;;
+      *) return 1 ;;
+   esac
 }
 
 # Check if data is found and exists
@@ -1211,6 +1336,9 @@ check_write_access() {
       MOUNT="$(mount_command $FS)"
 
       refresh_devs
+      if mountpoint -q "${MINIOS_PERCH_ROOT:-/memory/perch}"; then
+         umount "${MINIOS_PERCH_ROOT:-/memory/perch}" || return 1
+      fi
       $MOUNT "$DRIVE" "$CHANDIR" $OPTIONS 2>/dev/null || return 1
       if [ $? -eq 0 ]; then
          # check if changes directory exists and is writable
@@ -1245,11 +1373,12 @@ check_write_access() {
 #
 mount_perch_drive() {
    debug_log "mount_perch_drive" "$*"
-   local TIMEOUT DRIVE FS OPTIONS MOUNT CHANDIR PERCHDIR LABEL
+   local TIMEOUT DRIVE FS OPTIONS MOUNT CHANDIR PERCHDIR LABEL PERCHROOT
 
    DRIVE="$1"
    CHANDIR="$2"
    PERCHDIR="$3"
+   PERCHROOT="${MINIOS_PERCH_ROOT:-/memory/perch}"
 
    case "$PERCHDIR" in
    /dev/disk/by-label/*)
@@ -1277,28 +1406,102 @@ mount_perch_drive() {
    FS="$(device_bestfs "$DRIVE")"
    OPTIONS="$(fs_options $FS)"
    MOUNT="$(mount_command $FS)"
+   mkdir -p "$PERCHROOT" "$CHANDIR" || return 1
+   # Discovery mounted this path read-only before session selection.
+   if mountpoint -q "$PERCHROOT"; then
+      umount "$PERCHROOT" || return 1
+   fi
 
    echo -n "* Waiting for persistent changes on $DRIVE .." >&2
    for TIMEOUT in $(seq 1 20); do
       echo -n "." >&2
       refresh_devs
-      if $MOUNT "$DRIVE" "$CHANDIR" $OPTIONS 2>/dev/null; then
-         # Save the writable partition root path for later use (e.g., loading modules)
-         echo "$CHANDIR" >/run/perch_root
-         if [ -n "$PERCHDIR" ] && [ "$PERCHDIR" != "/" ]; then
-            mkdir -p "$CHANDIR/$PERCHDIR"
-            if $MOUNT --bind "$CHANDIR/$PERCHDIR" "$CHANDIR"; then
-               echo -e "\n" >&2
-               break
-            fi
-         else
+      if $MOUNT "$DRIVE" "$PERCHROOT" $OPTIONS 2>/dev/null; then
+         # Keep the partition root separate from the numbered-session store.
+         echo "$PERCHROOT" >"${MINIOS_PERCH_ROOT_FILE:-/run/perch_root}"
+         [ -n "$PERCHDIR" ] && [ "$PERCHDIR" != / ] || PERCHDIR="$LIVEKITNAME/changes"
+         mkdir -p "$PERCHROOT/$PERCHDIR"
+         if $MOUNT --bind "$PERCHROOT/$PERCHDIR" "$CHANDIR"; then
             echo -e "\n" >&2
-            break
+            echo "$PERCHDIR"
+            return 0
          fi
+         umount "$PERCHROOT" 2>/dev/null
       fi
       sleep 1
    done
-   echo "$PERCHDIR"
+   return 1
+}
+
+# Interactively choose storage, optional encryption and DynBlk compression for
+# a new persistence session. The result is printed as three shell words:
+# backend, encryption and compression.
+select_new_session_mode() {
+   debug_log "select_new_session_mode" "$*"
+   local OPTIONS SELECTED MODE ENCRYPTION ENCRYPT_OPTIONS COMPRESSION COMP_OPTIONS CODEC MENU_TTY
+   MENU_TTY="${MINIOS_MENU_TTY:-/dev/tty1}"
+   OPTIONS="/tmp/minios-session-modes.$$"
+   : >"$OPTIONS" || return 1
+
+   printf '%s\n' 'Native' >>"$OPTIONS"
+   dynblk_available && printf '%s\n' 'DynBlk' >>"$OPTIONS"
+   vmdk_available && printf '%s\n' 'VMDK' >>"$OPTIONS"
+   command -v @mount.dynfilefs >/dev/null 2>&1 && printf '%s\n' 'DynFileFS' >>"$OPTIONS"
+   if command -v truncate >/dev/null 2>&1 && command -v mke2fs >/dev/null 2>&1; then
+      printf '%s\n' 'Raw' >>"$OPTIONS"
+   fi
+   case "$(device_bestfs "$1")" in
+   ext2 | ext3 | ext4 | btrfs | xfs | f2fs | reiserfs)
+      printf '%s\n' 'SquashFS' >>"$OPTIONS"
+      ;;
+   esac
+
+   SELECTED=$(ncurses-menu -t 'Select storage:' -f "$OPTIONS" 2>&1 >"$MENU_TTY" <"$MENU_TTY")
+   rm -f "$OPTIONS"
+   case "$SELECTED" in
+   Native) MODE=native ;;
+   DynFileFS) MODE=dynfilefs ;;
+   DynBlk) MODE=dynblk ;;
+   VMDK) MODE=vmdk ;;
+   Raw) MODE=raw ;;
+   SquashFS) MODE=squashfs ;;
+   *) return 1 ;;
+   esac
+
+   ENCRYPTION=none
+   case "$MODE" in
+   raw | dynfilefs | dynblk | vmdk)
+      ENCRYPT_OPTIONS="/tmp/minios-session-encryption.$$"
+      printf '%s\n' 'None' >"$ENCRYPT_OPTIONS" || return 1
+      if luks_layer_available && { [ "$MODE" = dynblk ] || [ "$MODE" = vmdk ] || command -v losetup >/dev/null 2>&1; }; then
+         printf '%s\n' 'LUKS2' >>"$ENCRYPT_OPTIONS"
+      fi
+      SELECTED=$(ncurses-menu -t 'Encryption:' -f "$ENCRYPT_OPTIONS" 2>&1 >"$MENU_TTY" <"$MENU_TTY")
+      rm -f "$ENCRYPT_OPTIONS"
+      case "$SELECTED" in
+      None) ENCRYPTION=none ;;
+      LUKS2) ENCRYPTION=luks ;;
+      *) return 1 ;;
+      esac
+      ;;
+   esac
+
+   COMPRESSION=none
+   if [ "$MODE" = dynblk ] && [ "$ENCRYPTION" = none ]; then
+      COMP_OPTIONS="/tmp/minios-session-compression.$$"
+      printf '%s\n' 'None' >"$COMP_OPTIONS" || return 1
+      for CODEC in lz4 lz4hc lzo lzo-rle zstd deflate; do
+         dynblk_codec_available "$CODEC" && printf '%s\n' "$CODEC" >>"$COMP_OPTIONS"
+      done
+      SELECTED=$(ncurses-menu -t 'Compression:' -f "$COMP_OPTIONS" 2>&1 >"$MENU_TTY" <"$MENU_TTY")
+      rm -f "$COMP_OPTIONS"
+      case "$SELECTED" in
+      None) COMPRESSION=none ;;
+      lz4 | lz4hc | lzo | lzo-rle | zstd | deflate) COMPRESSION="$SELECTED" ;;
+      *) return 1 ;;
+      esac
+   fi
+   printf '%s %s %s\n' "$MODE" "$ENCRYPTION" "$COMPRESSION"
 }
 
 # Restore persistent changes from previous session.
@@ -1307,22 +1510,30 @@ mount_perch_drive() {
 # $1 = partition on which changes will be stored
 # $2 = changes directory
 # $3 = persistent changes directory within changes directory
-# $4 = action to perform (e.g., resume, new, ask)
+# $4 = action to perform (e.g., resume, new, setup, ask)
 # $5 = session mode
 # $6 = automatic resume (true = create a new session when resume has nothing usable)
+# $7 = requested encryption for a newly created session
+# $8 = requested compression for a newly created DynBlk session
+# $9 = original session selector, before resolving the store (optional)
 #
 restore_perch_session() {
    debug_log "restore_perch_session" "$*"
-   local DRIVE CHANDIR PERCHDIR REQUESTED_SESSION ACTION LASTSESSION LASTMODE LASTVERSION LASTEDITION LASTSIZE NEW DIR USAGE LASTMOD DAYS PERCHMODE SESSIONS SELECTED VERSION EDITION SYSTEM_VERSION SYSTEM_EDITION UNION SYSTEM_UNION LASTUNION NEW_SESSION AUTO_RESUME COMPAT_TITLE COMPAT_SYSTEM COMPAT_SESSION
+   local DRIVE CHANDIR PERCHDIR REQUESTED_SESSION ACTION LASTSESSION LASTMODE LASTENCRYPTION LASTVERSION LASTEDITION LASTSIZE NEW DIR USAGE LASTMOD DAYS PERCHMODE PERCHENCRYPT PERCHCOMP SESSIONS SELECTED VERSION EDITION SYSTEM_VERSION SYSTEM_EDITION UNION SYSTEM_UNION LASTUNION NEW_SESSION AUTO_RESUME COMPAT_TITLE COMPAT_SYSTEM COMPAT_SESSION SESSION_SELECTION RESET_MODE
 
    DRIVE="$1"
    CHANDIR="$2"
    PERCHDIR="$3"
-   REQUESTED_SESSION="$3"
+   REQUESTED_SESSION="${9:-$3}"
    ACTION="$4"
    PERCHMODE="$5"
    AUTO_RESUME="${6:-false}"
+   PERCHENCRYPT="${7:-none}"
+   : "${PERCHENCRYPT:=none}"
+   PERCHCOMP="${8:-none}"
+   : "${PERCHCOMP:=none}"
    NEW_SESSION="false"
+   RESET_MODE=""
 
    # Get current system's MiniOS version and edition
    if [ -f /etc/minios-release ]; then
@@ -1339,12 +1550,16 @@ restore_perch_session() {
    # Supported syntax allows perchdir=/dev/sda1/changes
    # In this case, perchdir is mounted on $CHANDIR and action is prompted
    if echo "$PERCHDIR" | grep -q '^/dev/'; then
-      PERCHDIR=$(mount_perch_drive "$DRIVE" "$CHANDIR" "$PERCHDIR" 2>/dev/null)
-      if [ "$PERCHDIR" = "resume" ] || [ "$PERCHDIR" = "new" ] || [ "$PERCHDIR" = "ask" ]; then
+      PERCHDIR=$(mount_perch_drive "$DRIVE" "$CHANDIR" "$PERCHDIR" 2>/dev/null) || return 1
+      if [ "$PERCHDIR" = "resume" ] || [ "$PERCHDIR" = "new" ] || [ "$PERCHDIR" = "setup" ] || [ "$PERCHDIR" = "ask" ]; then
          ACTION="$PERCHDIR"
       fi
    fi
 
+   recover_perch_save "$CHANDIR" || {
+      echo "Cannot recover an interrupted session save" >&2
+      return 1
+   }
    SESSIONS=$(session_metadata_select "$CHANDIR") || {
       echo "Cannot read persistence session metadata" >&2
       return 1
@@ -1356,6 +1571,8 @@ restore_perch_session() {
          return 1
       fi
       LASTMODE=$(sed -n "s/^session_mode\[$LASTSESSION\]=//p" "$SESSIONS")
+      LASTENCRYPTION=$(sed -n "s/^session_encryption\[$LASTSESSION\]=//p" "$SESSIONS")
+      : "${LASTENCRYPTION:=none}"
       LASTVERSION=$(sed -n "s/^session_version\[$LASTSESSION\]=//p" "$SESSIONS")
       LASTEDITION=$(sed -n "s/^session_edition\[$LASTSESSION\]=//p" "$SESSIONS")
       LASTUNION=$(sed -n "s/^session_union\[$LASTSESSION\]=//p" "$SESSIONS")
@@ -1366,10 +1583,28 @@ restore_perch_session() {
    if echo "$REQUESTED_SESSION" | grep -q '^[0-9][0-9]*$' && [ -d "$CHANDIR/$REQUESTED_SESSION" ]; then
       LASTSESSION="$REQUESTED_SESSION"
       LASTMODE=$(sed -n "s/^session_mode\[$LASTSESSION\]=//p" "$SESSIONS" 2>/dev/null)
+      LASTENCRYPTION=$(sed -n "s/^session_encryption\[$LASTSESSION\]=//p" "$SESSIONS" 2>/dev/null)
+      : "${LASTENCRYPTION:=none}"
       LASTVERSION=$(sed -n "s/^session_version\[$LASTSESSION\]=//p" "$SESSIONS" 2>/dev/null)
       LASTEDITION=$(sed -n "s/^session_edition\[$LASTSESSION\]=//p" "$SESSIONS" 2>/dev/null)
       LASTUNION=$(sed -n "s/^session_union\[$LASTSESSION\]=//p" "$SESSIONS" 2>/dev/null)
       LASTSIZE=$(sed -n "s/^session_size\[$LASTSESSION\]=//p" "$SESSIONS" 2>/dev/null)
+   fi
+
+   if [ "$ACTION" = "ask" ] && [ -z "$LASTSESSION" ]; then
+      ACTION="setup"
+   fi
+
+   if [ "$ACTION" = "setup" ]; then
+      SESSION_SELECTION=$(select_new_session_mode "$DRIVE") || {
+         echo "No persistence session type was selected" >&2
+         return 1
+      }
+      set -- $SESSION_SELECTION
+      PERCHMODE="$1"
+      PERCHENCRYPT="${2:-none}"
+      PERCHCOMP="${3:-none}"
+      ACTION="new"
    fi
 
    if [ "$ACTION" != "new" ] && [ -z "$LASTSESSION" ]; then
@@ -1381,11 +1616,6 @@ restore_perch_session() {
       fi
    fi
 
-   if [ "$ACTION" = "new" ] && [ "$PERCHMODE" = "squashfs" ]; then
-      echo "SquashFS session creation is unavailable until save support is complete" >&2
-      return 1
-   fi
-
    if [ "$ACTION" = "new" ]; then
       :
    elif [ -n "$LASTSESSION" ]; then
@@ -1394,8 +1624,11 @@ restore_perch_session() {
          local SESSION_CONFIRMED="false"
          while [ "$SESSION_CONFIRMED" = "false" ]; do
             ls -1 $CHANDIR | grep -E "^[0-9]+" | while read DIR; do
-               local S_VERSION S_EDITION S_UNION INFO_PARTS SESSION_INFO
-                S_VERSION=$(sed -n "s/^session_version\[$DIR\]=//p" "$SESSIONS")
+               local S_MODE S_ENCRYPTION S_LABEL S_VERSION S_EDITION S_UNION INFO_PARTS SESSION_INFO
+               S_MODE=$(sed -n "s/^session_mode\[$DIR\]=//p" "$SESSIONS")
+               S_ENCRYPTION=$(sed -n "s/^session_encryption\[$DIR\]=//p" "$SESSIONS")
+               : "${S_ENCRYPTION:=none}"
+               S_VERSION=$(sed -n "s/^session_version\[$DIR\]=//p" "$SESSIONS")
                 S_EDITION=$(sed -n "s/^session_edition\[$DIR\]=//p" "$SESSIONS")
                 S_UNION=$(sed -n "s/^session_union\[$DIR\]=//p" "$SESSIONS")
 
@@ -1410,29 +1643,44 @@ restore_perch_session() {
                   INFO_PARTS="$INFO_PARTS$S_UNION"
                fi
 
-               [ -n "$INFO_PARTS" ] && SESSION_INFO=" ($INFO_PARTS)"
+               case "$S_MODE:$S_ENCRYPTION" in
+               native:none) S_LABEL=Native ;;
+               raw:none) S_LABEL=Raw ;;
+               raw:luks) S_LABEL=Raw+LUKS ;;
+               dynfilefs:none) S_LABEL=DynFileFS ;;
+               dynfilefs:luks) S_LABEL=DynFileFS+LUKS ;;
+               dynblk:none) S_LABEL=DynBlk ;;
+               dynblk:luks) S_LABEL=DynBlk+LUKS ;;
+               vmdk:none) S_LABEL=VMDK ;;
+               vmdk:luks) S_LABEL=VMDK+LUKS ;;
+               squashfs:none) S_LABEL=SquashFS ;;
+               *) S_LABEL=Unsupported ;;
+               esac
+               [ -n "$INFO_PARTS" ] && SESSION_INFO=" $INFO_PARTS"
 
                USAGE=$(du -s -h "$CHANDIR/$DIR" 2>/dev/null | sed -r "s/[[:space:]].*//")
                LASTMOD=$(date -r "$CHANDIR/$DIR" "+%Y-%m-%d %H:%M:%S")
                DAYS=$(date_diff_since_now "$LASTMOD")
 
-               echo "$LASTMOD Resume session #$DIR$SESSION_INFO - last access $DAYS ago - using $USAGE" | sed -r "s/(.)\$/ \1B/"
+               echo "$LASTMOD #$DIR [$S_LABEL]$SESSION_INFO - $USAGE - $DAYS ago" | sed -r "s/(.)\$/ \1B/"
 
             done | sort -r | cut -d " " -f 3- >/tmp/sessions.txt
 
-            SELECTED=$(ncurses-menu -t 'Select action:' -o 'Start a new session' -f /tmp/sessions.txt 2>&1 >/dev/tty1 </dev/tty1)
+             SELECTED=$(ncurses-menu -t 'Select session:' -o '+ New session' -f /tmp/sessions.txt 2>&1 >"${MINIOS_MENU_TTY:-/dev/tty1}" <"${MINIOS_MENU_TTY:-/dev/tty1}")
 
             if [ -z "$SELECTED" ]; then
                continue
             fi
 
-            if echo "$SELECTED" | grep -q "new"; then
-               ACTION="new"
+            if echo "$SELECTED" | grep -q "New session"; then
+               ACTION="setup"
                SESSION_CONFIRMED="true"
             else
                PERCHDIR=$(echo "$SELECTED" | sed -r 's/.*#//' | sed -r 's/[^0-9].*//')
-               local SELECTED_VERSION SELECTED_EDITION SELECTED_UNION SELECTED_SIZE
+               local SELECTED_ENCRYPTION SELECTED_VERSION SELECTED_EDITION SELECTED_UNION SELECTED_SIZE
                 PERCHMODE=$(sed -n "s/^session_mode\[$PERCHDIR\]=//p" "$SESSIONS")
+                SELECTED_ENCRYPTION=$(sed -n "s/^session_encryption\[$PERCHDIR\]=//p" "$SESSIONS")
+                PERCHENCRYPT="${SELECTED_ENCRYPTION:-none}"
                 SELECTED_VERSION=$(sed -n "s/^session_version\[$PERCHDIR\]=//p" "$SESSIONS")
                 SELECTED_EDITION=$(sed -n "s/^session_edition\[$PERCHDIR\]=//p" "$SESSIONS")
                 SELECTED_UNION=$(sed -n "s/^session_union\[$PERCHDIR\]=//p" "$SESSIONS")
@@ -1458,15 +1706,22 @@ restore_perch_session() {
                fi
 
                if [ -n "$WARNING_TITLE" ]; then
-                  WARNING_TITLE="${WARNING_TITLE}\nUsing this session may cause system instability.\nProceed anyway?"
+                   WARNING_TITLE="${WARNING_TITLE}\nContinuing may be unstable.\nReset removes system programs.\n/home and /root are kept."
 
-                  WARNING_CHOICE=$(ncurses-menu \
-                     -t "${WARNING_TITLE}" \
-                     -o "Yes, proceed at my own risk" \
-                     -o "No, return to session list" \
-                     2>&1 >/dev/tty1 </dev/tty1)
+                   WARNING_CHOICE=$(ncurses-menu \
+                      -t "${WARNING_TITLE}" \
+                      -o "No, return to session list" \
+                      -o "Yes, proceed at my own risk" \
+                      -o "Reset, keep settings" \
+                      -o "Reset, keep data" \
+                      2>&1 >"${MINIOS_MENU_TTY:-/dev/tty1}" <"${MINIOS_MENU_TTY:-/dev/tty1}")
 
-                  if echo "$WARNING_CHOICE" | grep -q "Yes"; then
+                   RESET_MODE=""
+                   case "$WARNING_CHOICE" in
+                   'Reset, keep settings') RESET_MODE=settings ;;
+                   'Reset, keep data') RESET_MODE=data ;;
+                   esac
+                   if [ "$WARNING_CHOICE" = 'Yes, proceed at my own risk' ] || [ -n "$RESET_MODE" ]; then
                      VERSION="$SELECTED_VERSION"
                      EDITION="$SELECTED_EDITION"
                      UNION="$SELECTED_UNION"
@@ -1546,6 +1801,7 @@ restore_perch_session() {
       elif [ "$ACTION" = "resume" ]; then
          PERCHDIR="$LASTSESSION"
          PERCHMODE="$LASTMODE"
+         PERCHENCRYPT="$LASTENCRYPTION"
          VERSION="$LASTVERSION"
          EDITION="$LASTEDITION"
          UNION="$LASTUNION"
@@ -1559,7 +1815,40 @@ restore_perch_session() {
       fi
    fi
 
+   if [ "$ACTION" = "setup" ]; then
+      SESSION_SELECTION=$(select_new_session_mode "$DRIVE") || {
+         echo "No persistence session type was selected" >&2
+         return 1
+      }
+      set -- $SESSION_SELECTION
+      PERCHMODE="$1"
+      PERCHENCRYPT="${2:-none}"
+      PERCHCOMP="${3:-none}"
+      ACTION="new"
+   fi
+
    if [ "$ACTION" = "new" ]; then
+      : "${PERCHMODE:=native}"
+      case "$PERCHENCRYPT" in
+      none | luks) ;;
+      *)
+         echo "Unsupported persistence encryption: $PERCHENCRYPT" >&2
+         return 1
+         ;;
+      esac
+      if [ "$PERCHMODE" = luks ]; then
+         echo "Unsupported persistence mode: luks" >&2
+         return 1
+      fi
+      if [ "$PERCHENCRYPT" = luks ]; then
+         case "$PERCHMODE" in
+         raw | dynfilefs | dynblk | vmdk) ;;
+         *)
+            echo "LUKS encryption is not supported with $PERCHMODE persistence" >&2
+            return 1
+            ;;
+         esac
+      fi
       # Consider only strictly-numeric session directories, ordered numerically
       # (not lexically, so 10 sorts after 9). Allocate strictly above the current
       # maximum and create the directory exclusively so an existing session is
@@ -1579,7 +1868,375 @@ restore_perch_session() {
    fi
 
    : "${PERCHMODE:=native}"
-   echo "$PERCHDIR" "$PERCHMODE" "$NEW_SESSION"
+   if [ "$NEW_SESSION" != true ]; then
+      case "$PERCHMODE:$PERCHENCRYPT" in
+      native:none | raw:none | raw:luks | dynfilefs:none | dynfilefs:luks | dynblk:none | dynblk:luks | vmdk:none | vmdk:luks | squashfs:none) ;;
+      *)
+         echo "Session #$PERCHDIR has unsupported persistence metadata" >&2
+         return 1
+         ;;
+      esac
+   fi
+   if [ -n "$RESET_MODE" ]; then
+      echo "$PERCHDIR" "$PERCHMODE" "$NEW_SESSION" "$PERCHENCRYPT" "$PERCHCOMP" "$RESET_MODE"
+   else
+      echo "$PERCHDIR" "$PERCHMODE" "$NEW_SESSION" "$PERCHENCRYPT" "$PERCHCOMP"
+   fi
+}
+
+# Reset a mounted session before attaching it to the system union. Never follow
+# session symlinks. A fresh tree drops AUFS whiteouts and OverlayFS attributes;
+# a rollback journal stays on the same filesystem as the original payload.
+session_reset_recover() {
+   local ROOT="$1" TX="$1/.minios-session-reset" CONF="${2:-}" ENTRY NAME METADATA=false
+   [ ! -L "$TX" ] || return 1
+   [ -d "$TX" ] || return 0
+   awk -v root="$ROOT/" 'index($2, root) == 1 { found=1 }
+      END { exit found }' "${MINIOS_PROC_MOUNTS:-/proc/mounts}" || return 1
+   [ -f "$TX/journal" ] && [ ! -L "$TX/journal" ] || return 1
+   for ENTRY in "$TX/old" "$TX/new" "$TX/installed"; do
+      [ -d "$ENTRY" ] && [ ! -L "$ENTRY" ] || return 1
+   done
+   [ ! -L "$TX/committed" ] || return 1
+   if [ ! -f "$TX/committed" ]; then
+      if [ -f "$TX/session.conf.before" ]; then
+         [ -n "$CONF" ] && [ ! -L "$TX/session.conf.before" ] || return 1
+         cp "$TX/session.conf.before" "$CONF.reset-recover" || return 1
+         session_conf_replace "$CONF" "$CONF.reset-recover" || return 1
+         rm -f "$(dirname "$CONF")/session.json" || return 1
+         METADATA=true
+      elif [ -f "$TX/session.conf.missing" ]; then
+         [ -n "$CONF" ] || return 1
+         rm -f "$CONF" "$(dirname "$CONF")/session.json" || return 1
+         METADATA=true
+      fi
+      for ENTRY in "$TX/installed"/* "$TX/installed"/.[!.]* "$TX/installed"/..?*; do
+         [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+         [ -d "$ENTRY" ] && [ ! -L "$ENTRY" ] || return 1
+         rm -rf -- "$ROOT/${ENTRY##*/}" || return 1
+         rmdir -- "$ENTRY" || return 1
+      done
+      # Clear candidate markers durably before restoring originals. Recovery
+      # itself may be interrupted; it must not remove already-restored data.
+      sync
+      for ENTRY in "$TX/old"/* "$TX/old"/.[!.]* "$TX/old"/..?*; do
+         [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+         NAME=${ENTRY##*/}
+         rm -rf -- "$ROOT/$NAME" || return 1
+         mv -- "$ENTRY" "$ROOT/$NAME" || return 1
+      done
+   fi
+   rm -rf -- "$TX" || return 1
+   # Metadata was selected before mounting the backend. Stop this activation
+   # after recovery so the next selection uses the restored compatibility data.
+   [ "$METADATA" = false ]
+}
+
+# The initrd BusyBox does not provide stat. Read numeric owners and permissions
+# with ls; do not copy directory xattrs, which may contain union opaque flags.
+session_reset_directory() {
+   local SOURCE="$1" TARGET="$2" ATTR
+   ATTR=$(LC_ALL=C ls -nd -- "$SOURCE" | awk '
+      { mode=0; for (i=2; i<=10; i++) {
+          c=substr($1,i,1); bit=(i-2)%3;
+          if (c != "-" && c != "S" && c != "T")
+             mode += (bit == 0 ? 4 : (bit == 1 ? 2 : 1)) * (i<=4 ? 64 : (i<=7 ? 8 : 1));
+        }
+        if (substr($1,4,1) ~ /[sS]/) mode+=2048;
+        if (substr($1,7,1) ~ /[sS]/) mode+=1024;
+        if (substr($1,10,1) ~ /[tT]/) mode+=512;
+        printf "%o %s %s\n", mode, $3, $4;
+      }') || return 1
+   set -- $ATTR
+   [ "$#" = 3 ] || return 1
+   chown "$2:$3" "$TARGET" && chmod "$1" "$TARGET" &&
+      touch -r "$SOURCE" "$TARGET"
+}
+
+session_reset_keep() {
+   local PATHNAME="$1" MODE="$2" INDEX="$3" BASE=${1##*/}
+   case "$BASE" in .wh.*) return 1 ;; esac
+   # Home trees are retained in their entirety in both modes, including hidden
+   # settings, caches and user-installed programs. Never classify them by dpkg.
+   case "$PATHNAME" in home | home/* | root | root/*) return 0 ;; esac
+   case "$PATHNAME" in
+   bin | bin/* | sbin | sbin/* | lib | lib/* | lib32 | lib32/* | lib64 | lib64/* | \
+   libx32 | libx32/* | usr/bin | usr/bin/* | usr/sbin | usr/sbin/* | \
+   usr/lib | usr/lib/* | usr/lib32 | usr/lib32/* | usr/lib64 | usr/lib64/* | \
+   usr/libexec | usr/libexec/* | usr/libx32 | usr/libx32/* | \
+   usr/local/bin | usr/local/bin/* | usr/local/sbin | usr/local/sbin/* | \
+   usr/local/lib | usr/local/lib/* | usr/local/libexec | usr/local/libexec/* | \
+   var/lib/dpkg | var/lib/dpkg/* | var/lib/apt | var/lib/apt/* | \
+   var/lib/debconf | var/lib/debconf/* | var/lib/flatpak | var/lib/flatpak/* | \
+   var/lib/snapd | var/lib/snapd/* | snap | snap/* | \
+   var/cache | var/cache/* | tmp | tmp/* | run | run/* | proc | proc/* | \
+   sys | sys/* | dev | dev/* | lost+found | workdir | workdir/* | \
+   etc/alternatives | etc/alternatives/* | etc/init.d | etc/init.d/* | \
+   etc/os-release | etc/minios-release | etc/debian_version | etc/lsb-release | \
+   etc/issue | etc/issue.net | etc/ld.so.cache)
+      return 1 ;;
+   esac
+   # Account identities belong to retained data: resetting UID/GID or passwords
+   # would make that data inaccessible and cause live-config to recreate users.
+   case "$PATHNAME" in
+   etc/passwd | etc/shadow | etc/group | etc/gshadow | etc/subuid | etc/subgid)
+      return 0 ;;
+   etc/ssh/ssh_host_* | etc/ssl/private/*)
+      return 0 ;;
+   var/lib/live/config/*)
+      case "$BASE" in
+       user-setup | root-setup | live-debconfig_passwd | last-authkeys-sync-time) return 0 ;;
+       gnome-panel-data | gnome-power-manager | gnome-screensaver | kaboom | \
+       kde-services | xfce4-panel | xscreensaver) return 0 ;;
+      debconf | dpkg | apt | hooks | locales) return 1 ;;
+      *) [ "$MODE" = settings ]; return ;;
+      esac ;;
+   esac
+   if [ "$MODE" = data ]; then
+      case "$PATHNAME" in
+      etc/ssh | etc/ssl | etc/ssl/private) return 0 ;;
+      etc | etc/*)
+         return 1 ;;
+      esac
+   fi
+   if [ -f "$INDEX.conffiles" ] && grep -Fqx -- "/$PATHNAME" "$INDEX.conffiles"; then
+      [ "$MODE" = settings ]; return
+   fi
+   case "$PATHNAME" in
+   etc/* | srv/* | var/lib/* | var/spool/* | var/www/*) return 0 ;;
+   esac
+   # Package-owned leaves outside /etc are software, not user-created data.
+   # Directories are traversed even when listed by dpkg: they can hold user data.
+   grep -Fqx -- "/$PATHNAME" "$INDEX" && return 1
+   return 0
+}
+
+session_reset_copy() {
+   local SOURCE="$1" TARGET="$2" PREFIX="$3" MODE="$4" INDEX="$5" ENTRY NAME REL
+   for ENTRY in "$SOURCE"/* "$SOURCE"/.[!.]* "$SOURCE"/..?*; do
+      [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+      NAME=${ENTRY##*/}
+      [ "$NAME" != .minios-session-reset ] || [ -n "$PREFIX" ] || continue
+      REL="${PREFIX:+$PREFIX/}$NAME"
+      if [ -d "$ENTRY" ] && [ ! -L "$ENTRY" ]; then
+         # Identity files and live-config markers must be reachable even when
+         # /etc is otherwise excluded in the data-only mode.
+         if [ "$REL" != etc ] && [ "$REL" != var/lib/live/config ]; then
+            session_reset_keep "$REL" "$MODE" /dev/null || continue
+         fi
+         mkdir -- "$TARGET/$NAME" || return 1
+         session_reset_copy "$ENTRY" "$TARGET/$NAME" "$REL" "$MODE" "$INDEX" || return 1
+         session_reset_directory "$ENTRY" "$TARGET/$NAME" || return 1
+      elif [ -f "$ENTRY" ] || [ -L "$ENTRY" ]; then
+         session_reset_keep "$REL" "$MODE" "$INDEX" || continue
+         cp -pP -- "$ENTRY" "$TARGET/$NAME" || return 1
+      fi
+      # Device nodes (including OverlayFS whiteouts), sockets and FIFOs are not
+      # carried into a new union layer.
+   done
+}
+
+session_reset_prepare() {
+   local ROOT="$1" MODE="$2" UNION="$3" TX="$1/.minios-session-reset"
+   local SOURCE="$ROOT" DEST ENTRY NAME LIST INFO BASE CONF="${4:-}"
+   case "$MODE:$UNION" in settings:aufs | data:aufs | settings:overlayfs | data:overlayfs) ;; *) return 1 ;; esac
+   case "$ROOT" in /*) ;; *) return 1 ;; esac
+   case "$(readlink -f "$ROOT")" in
+   '' | / | /memory/union | /run/initramfs/memory/union) return 1 ;;
+   esac
+   [ -d "$ROOT" ] && [ ! -L "$ROOT" ] || return 1
+   session_reset_recover "$ROOT" "$CONF" || return 1
+   # Reject nested mounts: a reset must never traverse another mounted device.
+   awk -v root="$ROOT/" 'index($2, root) == 1 { found=1 }
+      END { exit found }' "${MINIOS_PROC_MOUNTS:-/proc/mounts}" || return 1
+   if [ -d "$ROOT/changes" ] && [ -d "$ROOT/workdir" ]; then
+      [ ! -L "$ROOT/changes" ] && [ ! -L "$ROOT/workdir" ] || return 1
+      SOURCE="$ROOT/changes"
+   fi
+   mkdir -m 700 "$TX" || return 1
+   mkdir "$TX/new" "$TX/old" "$TX/installed" || return 1
+   : >"$TX/journal" || return 1
+   if [ -n "$CONF" ]; then
+      [ ! -L "$CONF" ] || return 1
+      if [ -f "$CONF" ]; then
+         cp "$CONF" "$TX/session.conf.before" || return 1
+      elif [ ! -e "$CONF" ]; then
+         : >"$TX/session.conf.missing" || return 1
+      else
+         return 1
+      fi
+   fi
+   : >"$TX/packages" || return 1
+   : >"$TX/packages.conffiles" || return 1
+   # Do not follow an untrusted dpkg/info symlink into the running initrd.
+   for BASE in "$SOURCE" "${MINIOS_RESET_BUNDLES:-/memory/bundles}"/*; do
+      INFO="$BASE/var/lib/dpkg/info"
+      [ -d "$INFO" ] && [ ! -L "$BASE" ] &&
+         [ ! -L "$BASE/var" ] && [ ! -L "$BASE/var/lib" ] &&
+         [ ! -L "$BASE/var/lib/dpkg" ] && [ ! -L "$INFO" ] || continue
+      for LIST in "$INFO"/*.list; do
+         [ -f "$LIST" ] && [ ! -L "$LIST" ] || continue
+         cat "$LIST" >>"$TX/packages" || return 1
+      done
+      for LIST in "$INFO"/*.conffiles; do
+         [ -f "$LIST" ] && [ ! -L "$LIST" ] || continue
+         awk '{ sub(/^(remove-on-upgrade|obsolete) /, "");
+                sub(/ (remove-on-upgrade|obsolete)$/, "");
+                if (substr($0,1,1) == "/") print }' "$LIST" >>"$TX/packages.conffiles" || return 1
+      done
+   done
+   DEST="$TX/new"
+   if [ "$UNION" = overlayfs ]; then
+      mkdir "$DEST/changes" "$DEST/workdir" || return 1
+      DEST="$DEST/changes"
+   fi
+   if ! session_reset_copy "$SOURCE" "$DEST" "" "$MODE" "$TX/packages"; then
+      session_reset_recover "$ROOT" "$CONF" || true
+      return 1
+   fi
+   if ! session_reset_directory "$SOURCE" "$DEST"; then
+      session_reset_recover "$ROOT" "$CONF" || true
+      return 1
+   fi
+   # Persist the complete candidate before moving any original data.
+   sync
+   for ENTRY in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
+      [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+      NAME=${ENTRY##*/}
+      [ "$NAME" != .minios-session-reset ] || continue
+      mv -- "$ENTRY" "$TX/old/$NAME" || { session_reset_recover "$ROOT" "$CONF"; return 1; }
+   done
+   sync
+   for ENTRY in "$TX/new"/* "$TX/new"/.[!.]* "$TX/new"/..?*; do
+      [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+      mkdir "$TX/installed/${ENTRY##*/}" || { session_reset_recover "$ROOT" "$CONF"; return 1; }
+      sync
+      mv -- "$ENTRY" "$ROOT/" || { session_reset_recover "$ROOT" "$CONF"; return 1; }
+   done
+   sync
+}
+
+session_reset_finish() {
+   local TX="$1/.minios-session-reset"
+   [ -d "$TX" ] && [ ! -L "$TX" ] || return 1
+   : >"$TX/committed" || return 1
+   sync
+   rm -rf -- "$TX"
+}
+
+# A normal Ventoy boot still uses the standard MiniOS session workflow.
+ventoy_perch_requested() {
+   [ -f "${MINIOS_VENTOY_DIR:-/ventoy}/ventoy_persistent_map" ]
+}
+
+# Resolve only the backend selected by Ventoy, never a filesystem label.
+ventoy_perch_device() {
+   local VENTOYDIR="${MINIOS_VENTOY_DIR:-/ventoy}" TIMEOUT DM_NAME DM_BLOCK DRIVE
+   [ -f "$VENTOYDIR/ventoy_persistent_map" ] || return 1
+   for TIMEOUT in 1 2 3 4 5; do
+      refresh_devs
+      for DM_NAME in "${MINIOS_SYS_CLASS_BLOCK:-/sys/class/block}"/dm-*/dm/name; do
+         [ -f "$DM_NAME" ] || continue
+         [ "$(cat "$DM_NAME" 2>/dev/null)" = vtoy_persistent ] || continue
+         DM_BLOCK="$(basename "$(dirname "$(dirname "$DM_NAME")")")"
+         DRIVE="${MINIOS_DEV_ROOT:-/dev}/$DM_BLOCK"
+         [ -b "$DRIVE" ] || continue
+         echo "$DRIVE"
+         return 0
+      done
+      [ "$TIMEOUT" = 5 ] || sleep 1
+   done
+   return 1
+}
+
+# Select a fresh RAM upper even if the failed image cannot be detached.
+# $1 = previous changes directory  $2 = warning
+ventoy_perch_unwind() {
+   local CHANGES="$1" PERCHROOT="${MINIOS_VENTOY_PERCH_ROOT:-/memory/ventoy-persistence}" PERCHRAM
+   umount "$CHANGES" 2>/dev/null || true
+   umount "$PERCHROOT" 2>/dev/null || true
+   PERCHRAM=$(mktemp -d "$(dirname "$CHANGES")/changes-ram.XXXXXX") || return 1
+   chmod 755 "$PERCHRAM" || return 1
+   # Keep the runtime changes path even if a busy image bind remains underneath.
+   mount --bind "$PERCHRAM" "$CHANGES" || return 1
+   MINIOS_VENTOY_RAM_CHANGES="$CHANGES"
+   MINIOS_VENTOY_PERSISTENCE=false
+   rm -f "$MINIOS_PERSISTENCE_RUNDIR/store-type" 2>/dev/null || true
+   perch_state_clear_pending
+   boot_warning_notify warning persistence "$2"
+   perch_state_publish failed ventoy unknown || true
+}
+
+# The selected image contains one upper, without MiniOS session metadata.
+# $1 = target changes directory
+ventoy_persistent_changes() {
+   local CHANGES="$1" DRIVE PERCHROOT="${MINIOS_VENTOY_PERCH_ROOT:-/memory/ventoy-persistence}" TARGET FS UNION_TYPE
+   persistence_requested || return 0
+   if ! DRIVE=$(ventoy_perch_device); then
+      if [ -f "${MINIOS_VENTOY_DIR:-/ventoy}/ventoy_persistent_map" ]; then
+         boot_warning_notify warning persistence "The selected Ventoy persistence image is unavailable; continuing in memory."
+      fi
+      return 0
+   fi
+   FS=$(device_bestfs "$DRIVE")
+   if [ "$FS" != ext4 ]; then
+      boot_warning_notify warning persistence "Ventoy persistence requires an ext4 image; continuing in memory."
+      return 0
+   fi
+   if ! mkdir -p "$PERCHROOT"; then
+      boot_warning_notify warning persistence "Cannot prepare the Ventoy persistence mountpoint; continuing in memory."
+      return 0
+   fi
+   if ! mount -t ext4 -o rw,noatime,errors=remount-ro "$DRIVE" "$PERCHROOT"; then
+      boot_warning_notify warning persistence "Cannot mount the selected Ventoy persistence image; continuing in memory."
+      return 0
+   fi
+   if [ -L "$PERCHROOT/changes" ] || [ -L "$PERCHROOT/workdir" ] ||
+      ! mkdir -p "$PERCHROOT/changes" ||
+      ! { mkdir "$PERCHROOT/.minios-write-test.$$" && rmdir "$PERCHROOT/.minios-write-test.$$"; }; then
+      ventoy_perch_unwind "$CHANGES" "The selected Ventoy persistence image is not writable; continuing in memory."
+      return
+   fi
+   UNION_TYPE=$(get_union_fs)
+   if [ -e "$PERCHROOT/.minios-union" ] || [ -L "$PERCHROOT/.minios-union" ]; then
+      if [ -L "$PERCHROOT/.minios-union" ] || [ ! -f "$PERCHROOT/.minios-union" ] ||
+         [ "$(cat "$PERCHROOT/.minios-union")" != "$UNION_TYPE" ]; then
+         ventoy_perch_unwind "$CHANGES" "The Ventoy image uses another union format; continuing in memory."
+         return
+      fi
+   elif ! printf '%s\n' "$UNION_TYPE" >"$PERCHROOT/.minios-union"; then
+      ventoy_perch_unwind "$CHANGES" "Cannot record the Ventoy upper format; continuing in memory."
+      return
+   fi
+   TARGET="$PERCHROOT"
+   if [ "$UNION_TYPE" = aufs ]; then
+      TARGET="$PERCHROOT/changes"
+   elif ! mkdir -p "$PERCHROOT/workdir"; then
+      ventoy_perch_unwind "$CHANGES" "Cannot prepare the Ventoy OverlayFS work directory; continuing in memory."
+      return
+   fi
+   if ! mount --bind "$TARGET" "$CHANGES"; then
+      ventoy_perch_unwind "$CHANGES" "Cannot activate Ventoy persistent changes; continuing in memory."
+      return
+   fi
+   if ! { mkdir -p "$MINIOS_PERSISTENCE_RUNDIR" &&
+      chmod 755 "$MINIOS_PERSISTENCE_RUNDIR" &&
+      printf '%s\n' ventoy-plugin >"$MINIOS_PERSISTENCE_RUNDIR/store-type" &&
+      chmod 644 "$MINIOS_PERSISTENCE_RUNDIR/store-type"; }; then
+      ventoy_perch_unwind "$CHANGES" "Cannot publish Ventoy persistence state; continuing in memory."
+      return
+   fi
+   MINIOS_VENTOY_PERSISTENCE=true
+   perch_state_prepare ventoy unknown "$PERCHROOT" current "$CHANGES"
+   echo "* Using the selected Ventoy persistence image"
+   case "$(cmdline_value perchdir)" in
+   '' | resume) ;;
+   *) boot_warning_notify warning persistence "Ventoy uses one persistent upper; perchdir session selection is ignored." ;;
+   esac
+   case "$(cmdline_value perchtoram)" in
+   '' | off) ;;
+   *) boot_warning_notify warning persistence "Ventoy persistent changes stay on storage; perchtoram is ignored." ;;
+   esac
 }
 
 # Manage persistence partition
@@ -1588,29 +2245,36 @@ restore_perch_session() {
 #
 manage_perch_partition() {
    debug_log "manage_perch_partition" "$*"
-   local PERCHPART RESIZEMEPART PERCHDEVICE DEVICE DRIVE PERCHDIR LABELS PART ALTPART FREE_SPACE_MB VTOY_PERST_DEV VTOY_PARENT VENTOYDIR MAPPER_NAME MAPPER_DEVICE DM_NAME DM_BLOCK
+   local PERCHPART RESIZEMEPART PERCHDEVICE DEVICE DRIVE PERCHDIR LABELS PART ALTPART FREE_SPACE_MB
+   local VENTOYDIR VENTOYDRIVE MAPPER_NAME MAPPER_DEVICE DM_NAME DM_BLOCK
 
    DRIVE="$1"
    PERCHDIR="$2"
 
-   # Determine the primary device and check for Ventoy environment
+   ventoy_perch_requested && return 0
    VENTOYDIR="${MINIOS_VENTOY_DIR:-/ventoy}"
    VENTOYDRIVE=$(awk '/linear/ {print $4; exit}' "$VENTOYDIR/ventoy_dm_table" 2>/dev/null)
-   if [ ! "$VENTOYDRIVE" ]; then
-      DEVICE="/dev/$(lsblk -no pkname "$DRIVE" 2>/dev/null | head -n 1)"
-   else
-      DEVICE="/dev/$(lsblk -no pkname "$VENTOYDRIVE" 2>/dev/null | head -n 1)"
-   fi
+   # A dd-written hybrid ISO may be mounted from the whole disk or partition 1.
+   DEVICE="${VENTOYDRIVE:-$DRIVE}"
+   local PARENT
+   case "$DEVICE" in
+   /dev/loop*)
+      PARENT=$(cat "$MINIOS_SYS_CLASS_BLOCK/${DEVICE##*/}/loop/backing_file" 2>/dev/null)
+      [ ! -b "$PARENT" ] || DEVICE="$PARENT"
+      ;;
+   esac
+   PARENT=$(lsblk -dno pkname "$DEVICE" 2>/dev/null)
+   [ -z "$PARENT" ] || DEVICE="/dev/$PARENT"
 
    for LABEL in persistence resizeme; do
-      PART=$(blkid -t LABEL="$LABEL" -o device -c /dev/null 2>/dev/null)
-      if [ "$PART" ]; then
-         PERCHDEVICE="/dev/$(lsblk -no pkname "$PART" 2>/dev/null | head -n 1)"
-         if [ "$PERCHDEVICE" != "$DEVICE" ]; then
+      for PART in $(blkid -t LABEL="$LABEL" -o device -c /dev/null 2>/dev/null); do
+         PERCHDEVICE=$(lsblk -dno pkname "$PART" 2>/dev/null)
+         if [ -z "$PERCHDEVICE" ] || [ "/dev/$PERCHDEVICE" != "$DEVICE" ]; then
             continue
          fi
          # Handle existing partitions
          if [ "$LABEL" = "resizeme" ]; then
+            [ "${3:-}" = ro ] && continue
             echo "* Found resizeme partition, resizing..." >&2
             if ! parted --fix -a optimal -s "$DEVICE" resizepart $(lsblk -no partn "$PART" 2>/dev/null) 100% >/dev/null 2>&1; then
                echo "$PERCHDIR"
@@ -1622,50 +2286,34 @@ manage_perch_partition() {
                return
             fi
          fi
-         PERCHPART="$PART"
+         PERCHPART="$PART/$LIVEKITNAME/changes"
          break
-      fi
+      done
+      [ -z "$PERCHPART" ] || break
    done
 
-   if [ ! "$PERCHPART" ]; then
-      # Check for Ventoy-specific persistence
-      if [ "$VENTOYDRIVE" ]; then
-         # Ventoy persistence plugin: Ventoy mounts the backend .dat file
-         # (configured in /ventoy/ventoy.json) as a loop device with label "persistence".
-         # This device has no parent disk (pkname is empty).
-         for VTOY_PERST_DEV in $(blkid -t LABEL="persistence" -o device -c /dev/null 2>/dev/null); do
-            if [ -b "$VTOY_PERST_DEV" ]; then
-               VTOY_PARENT=$(lsblk -no pkname "$VTOY_PERST_DEV" 2>/dev/null | head -n 1)
-               if [ -z "$VTOY_PARENT" ]; then
-                  debug_log "manage_perch_partition" "Found Ventoy persistence plugin device: $VTOY_PERST_DEV"
-                  PERCHPART="$VTOY_PERST_DEV"
-                  break
-               fi
+   if [ ! "$PERCHPART" ] && [ "$VENTOYDRIVE" ]; then
+      # Ventoy 1.1.18 uses VentoyPart; older releases use the partition name.
+      for MAPPER_NAME in VentoyPart "$(lsblk -no name "$VENTOYDRIVE" 2>/dev/null | head -n 1)"; do
+         [ -n "$MAPPER_NAME" ] || continue
+         MAPPER_DEVICE="${MINIOS_DEV_ROOT:-/dev}/mapper/$MAPPER_NAME"
+         # Ventoy may create a named block node, rather than a mapper symlink.
+         # Use dm-N so runtime checks can follow its actual sysfs dependencies.
+         for DM_NAME in "${MINIOS_SYS_CLASS_BLOCK:-/sys/class/block}"/dm-*/dm/name; do
+            [ -f "$DM_NAME" ] || continue
+            [ "$(cat "$DM_NAME" 2>/dev/null)" = "$MAPPER_NAME" ] || continue
+            DM_BLOCK="$(basename "$(dirname "$(dirname "$DM_NAME")")")"
+            if [ -e "${MINIOS_DEV_ROOT:-/dev}/$DM_BLOCK" ]; then
+               MAPPER_DEVICE="${MINIOS_DEV_ROOT:-/dev}/$DM_BLOCK"
+               break
             fi
          done
-         # Fallback: directory-based persistence on Ventoy partition
-         if [ ! "$PERCHPART" ]; then
-            # In Ventoy version 1.1.01 and higher, a device link to /dev/mapper is used
-            # instead of the VENTOY_LINUX_REMOUNT variable in the configuration file.
-            MAPPER_NAME="$(lsblk -no name "$VENTOYDRIVE" 2>/dev/null | head -n 1)"
-            MAPPER_DEVICE="/dev/mapper/$MAPPER_NAME"
-            if [ ! -e "$MAPPER_DEVICE" ] && [ -n "$MAPPER_NAME" ]; then
-               for DM_NAME in "${MINIOS_SYS_CLASS_BLOCK:-/sys/class/block}"/dm-*/dm/name; do
-                  [ -f "$DM_NAME" ] || continue
-                  [ "$(cat "$DM_NAME" 2>/dev/null)" = "$MAPPER_NAME" ] || continue
-                  DM_BLOCK="$(basename "$(dirname "$(dirname "$DM_NAME")")")"
-                  MAPPER_DEVICE="${MINIOS_DEV_ROOT:-/dev}/$DM_BLOCK"
-                  break
-               done
-            fi
-            if [ -e "$MAPPER_DEVICE" ]; then
-               PERCHPART="$MAPPER_DEVICE/minios/changes"
-            # If there is no device link in /dev/mapper, then an older version of Ventoy is used.
-            else
-               PERCHPART="$VENTOYDRIVE/minios/changes"
-            fi
+         if [ -e "$MAPPER_DEVICE" ]; then
+            PERCHPART="$MAPPER_DEVICE/$LIVEKITNAME/changes"
+            break
          fi
-      fi
+      done
+      [ -n "$PERCHPART" ] || PERCHPART="$VENTOYDRIVE/$LIVEKITNAME/changes"
    fi
 
    if [ ! "$PERCHPART" ]; then
@@ -1676,19 +2324,358 @@ manage_perch_partition() {
    echo "$PERCHPART"
 }
 
-cmdline_requests_persistence() {
+persistence_requested() {
    local TOKEN
    for TOKEN in $(cat "$MINIOS_CMDLINE_FILE" 2>/dev/null); do
       case "$TOKEN" in
-      perch | perchdir=* | perchmode=* | perchsize=* | perchreserve=* | perchformat=*) return 0 ;;
+      perch | perchdir=* | perchmode=* | perchencrypt=* | perchsize=* | perchreserve=* | perchcomp=*) return 0 ;;
       esac
    done
    return 1
 }
 
-persistence_requested() {
-   # Known perch parameters enable persistence handling. resume remains best-effort.
-   cmdline_requests_persistence
+# Recover a directory replacement interrupted before its metadata commit.
+# $1 = numbered-session store
+#
+recover_perch_save() {
+   local CHANDIR="$1" DIR NAME SESSION HAD TARGET OWNER FILE TMP
+   for DIR in "$CHANDIR"/.ram-save-*; do
+      [ -d "$DIR" ] && [ ! -L "$DIR" ] || continue
+      NAME="${DIR##*/}"
+      printf '%s\n' "$NAME" | grep -Eq '^\.ram-save-[A-Za-z0-9_-]+$' || return 1
+      if [ ! -f "$DIR/ready" ]; then
+         if [ -f "$DIR/prepared" ] && [ ! -e "$DIR/old" ]; then
+            [ ! -L "$DIR/session" ] || return 1
+            SESSION=$(cat "$DIR/session") || return 1
+            case "$SESSION" in '' | *[!0-9]*) return 1 ;; esac
+            rm -rf "$DIR" || return 1
+            sync
+         fi
+         continue
+      fi
+      if [ -f "$DIR/committed" ]; then
+         rm -rf "$DIR" || return 1
+         sync
+         continue
+      fi
+      [ ! -L "$DIR/session" ] && [ ! -L "$DIR/had-session" ] || return 1
+      SESSION=$(cat "$DIR/session") || return 1
+      HAD=$(cat "$DIR/had-session") || return 1
+      case "$SESSION" in '' | *[!0-9]*) return 1 ;; esac
+      case "$HAD" in 0 | 1) ;; *) return 1 ;; esac
+      TARGET="$CHANDIR/$SESSION"
+      [ ! -L "$TARGET" ] && [ ! -L "$DIR/old" ] || return 1
+      [ ! -e "$DIR/old" ] || [ -d "$DIR/old" ] || return 1
+      if [ -d "$TARGET" ]; then
+         [ ! -L "$TARGET/.ram-save-owner" ] || return 1
+         OWNER=$(cat "$TARGET/.ram-save-owner" 2>/dev/null) || OWNER=""
+         if [ "$OWNER" = "$NAME" ]; then
+            [ ! -e "$DIR/rejected" ] || return 1
+            mv "$TARGET" "$DIR/rejected" || return 1
+            sync
+         elif [ -d "$DIR/old" ] || [ "$HAD" = 0 ]; then
+            return 1
+         fi
+      elif [ -e "$TARGET" ]; then
+         return 1
+      fi
+      if [ -d "$DIR/old" ]; then
+         mv "$DIR/old" "$TARGET" || return 1
+         sync
+      elif [ "$HAD" = 1 ] && [ ! -d "$TARGET" ]; then
+         return 1
+      fi
+      for NAME in new rejected; do
+         [ ! -L "$DIR/$NAME" ] || return 1
+         [ ! -e "$DIR/$NAME" ] || [ -d "$DIR/$NAME" ] || return 1
+         [ ! -e "$DIR/$NAME" ] || rm -rf "$DIR/$NAME" || return 1
+      done
+      for FILE in session.conf session.json; do
+         [ ! -L "$DIR/$FILE.before" ] || return 1
+         if [ -f "$DIR/$FILE.before" ]; then
+            TMP=$(mktemp "$DIR/.restore.XXXXXX") || return 1
+            cp "$DIR/$FILE.before" "$TMP" || return 1
+            sync
+            mv -f "$TMP" "$CHANDIR/$FILE" || return 1
+         elif [ -f "$DIR/$FILE.absent" ]; then
+            rm -f "$CHANDIR/$FILE" || return 1
+         else
+            return 1
+         fi
+         sync
+      done
+      rm -rf "$DIR" || return 1
+      sync
+      boot_warning_notify warning persistence "Recovered session #$SESSION after an interrupted save."
+   done
+}
+
+# Find external MiniOS data without activating a session.
+# $1 = system data directory
+#
+find_perch_data() {
+   local DATA DRIVE PERCHDIR PERCHROOT FS MOUNT OPTIONS
+   ventoy_perch_requested && return 0
+   DATA="$1"
+   PERCHROOT="${MINIOS_PERCH_ROOT:-/memory/perch}"
+   mountpoint -q "$PERCHROOT" && return 0
+   DRIVE="$(mounted_device "$DATA")"
+   PERCHDIR="$(cmdline_value perchdir)"
+   if [ -f "${MINIOS_PERCH_STORE_FILE:-/run/perch_store}" ]; then
+      PERCHDIR=$(cat "${MINIOS_PERCH_STORE_FILE:-/run/perch_store}")
+   fi
+   case "$PERCHDIR" in
+   /dev/*) ;;
+   *) PERCHDIR=$(manage_perch_partition "$DRIVE" "" ro) ;;
+   esac
+   if [ -z "$PERCHDIR" ] && persistence_requested; then
+      case "$(device_bestfs "$DRIVE")" in
+      ext2 | ext3 | ext4 | btrfs | xfs | f2fs | vfat | exfat | ntfs3 | ntfs-3g)
+         PERCHDIR="$DRIVE/${DATA#"$(mounted_dir "$DATA")"/}/changes"
+         ;;
+      esac
+   fi
+   case "$PERCHDIR" in
+   /dev/disk/by-label/*)
+      DRIVE=$(blkid -t LABEL="$(printf '%s\n' "$PERCHDIR" | cut -d / -f 5)" -o device -c /dev/null 2>/dev/null)
+      ;;
+   /dev/mapper/*) DRIVE=$(printf '%s\n' "$PERCHDIR" | cut -d / -f 1-4) ;;
+   /dev/*) DRIVE=$(printf '%s\n' "$PERCHDIR" | cut -d / -f 1-3) ;;
+   *) return 0 ;;
+   esac
+   [ -n "$DRIVE" ] || return 0
+   FS="$(device_bestfs "$DRIVE")"
+   MOUNT="$(mount_command "$FS")"
+   OPTIONS="$(fs_options "$FS" ro)"
+   mkdir -p "$PERCHROOT" || return 1
+   if $MOUNT "$DRIVE" "$PERCHROOT" $OPTIONS 2>/dev/null; then
+      echo "$PERCHROOT" >"${MINIOS_PERCH_ROOT_FILE:-/run/perch_root}"
+      echo "$PERCHDIR" >"${MINIOS_PERCH_STORE_FILE:-/run/perch_store}"
+   fi
+   return 0
+}
+
+# Skip overrides if persistence uses the same device as the live data.
+# With a nested from= path, /minios on that device may belong to another installation.
+external_bundle_tree() {
+   local ROOT SRC DEV
+   [ -f "${MINIOS_PERCH_ROOT_FILE:-/run/perch_root}" ] || return 1
+   ROOT=$(cat "${MINIOS_PERCH_ROOT_FILE:-/run/perch_root}") || return 1
+   [ -d "$ROOT/$LIVEKITNAME" ] || return 1
+   SRC=$(mounted_device "$1")
+   DEV=$(mounted_device "$ROOT")
+   case "$SRC" in /dev/*)
+      if [ "$SRC" = "$DEV" ] || { [ -b "$SRC" ] && [ -b "$DEV" ] &&
+         [ "$(stat -Lc '%t:%T' "$SRC")" = "$(stat -Lc '%t:%T' "$DEV")" ]; }; then return 1; fi ;;
+   esac
+   printf '%s/%s\n' "$ROOT" "$LIVEKITNAME"
+}
+
+# Expose replacements at their system paths for image composition tools.
+# $1 = system data directory
+#
+bind_perch_bundles() {
+   local DATA PERCHDATA FILE
+   [ -z "$(toram_mode)" ] || return 0
+   DATA="$1"
+   PERCHDATA=$(external_bundle_tree "$DATA") || return 0
+   find_bundles "$DATA" "$PERCHDATA" | while IFS= read -r FILE; do
+      [ -f "$DATA/$FILE" ] && [ -f "$PERCHDATA/$FILE" ] || continue
+      [ ! "$DATA/$FILE" -ef "$PERCHDATA/$FILE" ] || continue
+      mount --bind "$PERCHDATA/$FILE" "$DATA/$FILE" || exit 1
+   done
+}
+
+# Return the requested system RAM mode, never matching perchtoram.
+#
+toram_mode() {
+   local TOKEN MODE
+   for TOKEN in $(cat "${MINIOS_CMDLINE_FILE:-/proc/cmdline}"); do
+      case "$TOKEN" in
+      toram | toram=full) MODE=full ;;
+      toram=trim) MODE=trim ;;
+      esac
+   done
+   echo "$MODE"
+}
+
+# Persistence copying is independent of system copying.
+#
+perchtoram_mode() {
+   local MODE DEFAULT TOKEN
+   persistence_requested || { echo off; return; }
+   DEFAULT=off
+   [ -z "$(toram_mode)" ] || DEFAULT=trim
+   MODE="$DEFAULT"
+   for TOKEN in $(cat "${MINIOS_CMDLINE_FILE:-/proc/cmdline}"); do
+      case "$TOKEN" in perchtoram=*) MODE="${TOKEN#*=}" ;; esac
+   done
+   case "$MODE" in
+   trim | full | off) ;;
+   *)
+      boot_warning_notify warning persistence "Invalid perchtoram value '$MODE'; using $DEFAULT."
+      MODE="$DEFAULT"
+      ;;
+   esac
+   echo "$MODE"
+}
+
+# Copy unopened session containers and a matching metadata subset.
+# $1 = source store  $2 = RAM directory  $3 = selected session
+# $4 = copying mode  $5 = selected backend
+#
+copy_perch_to_ram() {
+   local CHANDIR RAM SESSION MODE BACKEND DIR ID TYPE LIST CONF SIZE FREE AVAILABLE IDS
+   CHANDIR="$1"
+   RAM="$2"
+   SESSION="$3"
+   MODE="$4"
+   BACKEND="$5"
+   [ ! -e "$RAM" ] || return 1
+   mkdir -m 700 -p "$RAM" || return 1
+   LIST="$RAM.sessions"
+   : >"$LIST" || return 1
+   CONF="$CHANDIR/session.conf"
+   for DIR in "$CHANDIR"/*; do
+      [ -d "$DIR" ] && [ ! -L "$DIR" ] || continue
+      ID="${DIR##*/}"
+      case "$ID" in '' | *[!0-9]*) continue ;; esac
+      [ "$MODE" = full ] || [ "$ID" = "$SESSION" ] || continue
+      TYPE=$(sed -n "s/^session_mode\[$ID\]=//p" "$CONF" 2>/dev/null)
+      [ "$ID" != "$SESSION" ] || TYPE="$BACKEND"
+      case "$TYPE" in raw | dynfilefs | dynblk | vmdk | squashfs) ;; *) continue ;; esac
+      printf '%s\n' "$ID" >>"$LIST" || return 1
+   done
+   # cp may materialize sparse files, so reserve their logical size.
+   SIZE=$(
+      while IFS= read -r ID; do
+         find "$CHANDIR/$ID" -type f -exec ls -ln {} \;
+      done <"$LIST" | awk '{ bytes += $5 } END { printf "%.0f\n", bytes / 1024 + 65536 }'
+   ) || return 1
+   FREE=$(df -Pk "$RAM" | awk 'END { print $4 }')
+   AVAILABLE=$(awk '$1 == "MemAvailable:" { print $2 }' "${MINIOS_PROC_MEMINFO:-/proc/meminfo}")
+   [ "${FREE:-0}" -ge "$SIZE" ] && [ "${AVAILABLE:-0}" -ge "$SIZE" ] || return 1
+   [ "$FREE" -le "$AVAILABLE" ] || FREE="$AVAILABLE"
+   prepare_perch_ram "$RAM" "$((FREE - 65536))" || return 1
+   while IFS= read -r ID; do
+      [ -z "$(find "$CHANDIR/$ID" -type l -print)" ] || return 1
+      cp -a "$CHANDIR/$ID" "$RAM/$ID" || return 1
+   done <"$LIST"
+   IDS=$(tr '\n' ',' <"$LIST")
+   if [ -f "$CONF" ]; then
+      awk -v ids=",$IDS" '
+         /^default=/ || /^running=/ { next }
+         /^session_[A-Za-z_]+\[[0-9]+\]=/ {
+            id = $0; sub(/^[^[]*\[/, "", id); sub(/\].*$/, "", id)
+            if (index(ids, "," id ",") == 0) next
+         }
+         { print }
+      ' "$CONF" >"$RAM/session.conf" || return 1
+   else
+      : >"$RAM/session.conf" || return 1
+   fi
+   [ "$BACKEND" = native ] || printf 'default=%s\n' "$SESSION" >>"$RAM/session.conf"
+   chmod 600 "$RAM/session.conf" || return 1
+   rm -f "$LIST"
+}
+
+# Bound the session store separately from the system RAM copy.
+# $1 = RAM store mountpoint  $2 = size in KiB
+#
+prepare_perch_ram() {
+   local RAM="$1" SIZE="$2"
+   [ "$SIZE" -ge 65536 ] || return 1
+   mount -t tmpfs -o "size=${SIZE}k,mode=0700" tmpfs "$RAM"
+}
+
+remove_perch_ram() {
+   if mountpoint -q "$1"; then
+      umount "$1" || return 1
+   fi
+   rm -rf "$1"
+   rm -f "$1.sessions"
+}
+
+# List relative bundle paths, keeping the system and modules groups in order.
+# $1 = system data directory
+# $2 = external data directory (optional)
+#
+find_bundles() {
+   local DATA PERCHDATA FILE KERNEL
+   DATA="$1"
+   PERCHDATA="$2"
+   KERNEL="$(get_running_kernel)"
+   (
+      { ls -1 "$DATA"; [ ! -d "$PERCHDATA" ] || ls -1 "$PERCHDATA"; } |
+         grep '[.]'$BEXT'$' | sort -u | sort -n
+      {
+         (cd "$DATA" && find modules/ \( -type f -o -type l \) 2>/dev/null)
+         [ ! -d "$PERCHDATA" ] || (cd "$PERCHDATA" && find modules/ \( -type f -o -type l \) 2>/dev/null)
+      } | grep '[.]'$BEXT'$' | sort -u | sortmod
+   ) | filter | while IFS= read -r FILE; do
+      case "${FILE##*/}" in
+      01-kernel-*".$BEXT")
+         [ "${FILE##*/}" = "01-kernel-$KERNEL.$BEXT" ] || continue
+         ;;
+      esac
+      printf '%s\n' "$FILE"
+   done
+}
+
+dynblk_available() {
+   secure_boot_enabled && return 1
+   command -v dynblk >/dev/null 2>&1
+}
+
+vmdk_available() {
+   dynblk_available && dynblk limits --format vmdk >/dev/null 2>&1
+}
+
+dynblk_codec_registered() {
+   local CODEC="$1" PROC_CRYPTO="${MINIOS_PROC_CRYPTO:-/proc/crypto}"
+   [ -r "$PROC_CRYPTO" ] || return 1
+   awk -v wanted="$CODEC" '
+      $1 == "name" && $2 == ":" { name = $3 }
+      $1 == "type" && $2 == ":" && name == wanted && $3 == "compression" { found = 1 }
+      END { exit found ? 0 : 1 }
+   ' "$PROC_CRYPTO"
+}
+
+dynblk_codec_available() {
+   local CODEC="$1"
+   case "$CODEC" in
+   none) return 0 ;;
+   lz4 | lz4hc | lzo | lzo-rle | zstd | deflate | 842) ;;
+   *) return 1 ;;
+   esac
+   dynblk_codec_registered "$CODEC" && return 0
+   modprobe -q "crypto-$CODEC" 2>/dev/null || modprobe -q "$CODEC" 2>/dev/null || return 1
+   dynblk_codec_registered "$CODEC"
+}
+
+block_session_available() {
+   case "$1" in
+   dynblk) dynblk_available ;;
+   vmdk) vmdk_available ;;
+   *) return 0 ;;
+   esac
+}
+
+dynblk_device_valid() {
+   local DEVICE="$1" INDEX
+   case "$DEVICE" in
+   /dev/dynblk*) ;;
+   *) return 1 ;;
+   esac
+   INDEX=${DEVICE#/dev/dynblk}
+   case "$INDEX" in
+   '' | *[!0-9]*) return 1 ;;
+   esac
+   [ "$INDEX" -le 255 ]
+}
+
+dynblk_device_ready() {
+   dynblk_device_valid "$1" && [ -b "$1" ]
 }
 
 # Free space in whole MB on the filesystem that holds $1.
@@ -1747,6 +2734,8 @@ perch_space_warn() {
 : "${MINIOS_PROC_MOUNTINFO:=/proc/self/mountinfo}"
 : "${MINIOS_PROC_MEMINFO:=/proc/meminfo}"
 : "${MINIOS_UNSQUASHFS:=/bin/unsquashfs}"
+: "${MINIOS_PERSISTENCE_TTY:=/dev/tty1}"
+: "${MINIOS_PERSISTENCE_TTY_OUTPUT:=$MINIOS_PERSISTENCE_TTY}"
 : "${MINIOS_CMDLINE_FILE:=/proc/cmdline}"
 : "${MINIOS_SYS_CLASS_BLOCK:=/sys/class/block}"
 : "${MINIOS_DEV_ROOT:=/dev}"
@@ -1904,9 +2893,12 @@ perch_store_identity() {
 # Publish the boot-time persistence result for runtime consumers. A successful
 # record is bound to this boot and to the actual durable numbered-session store.
 # $1 level  $2 mode  $3 session  $4 session store  $5 active generation
+# $6 dynblk device  $7 encryption  $8 crypt mapper  $9 owned loop device
 perch_state_publish() {
    local LEVEL="$1" MODE="$2" SESSION="$3" STORE="$4" GENERATION="$5"
-   local TMP BOOTID DURABLE=0 WRITABLE=0 DEVICE=0 INODE=0 IDENTITY
+   local DYNBLK_DEVICE="${6:-none}"
+   local ENCRYPTION="${7:-none}" CRYPT_MAPPER="${8:-none}" LOOP_DEVICE="${9:-none}"
+   local TMP BOOTID DURABLE=0 WRITABLE=0 DEVICE=0 INODE=0 IDENTITY LOOP_INDEX
    BOOTID=$(cat "$MINIOS_BOOT_ID_FILE" 2>/dev/null) || BOOTID="unknown"
    case "$BOOTID" in
    '' | *[!0-9A-Fa-f-]*) BOOTID="unknown" ;;
@@ -1915,21 +2907,42 @@ perch_state_publish() {
    '' | *[!0-9]*) SESSION="unknown" ;;
    esac
    case "$MODE" in
-   native | dynfilefs | raw | luks | squashfs) ;;
+   native | dynfilefs | dynblk | vmdk | raw | squashfs | ventoy) ;;
    *) MODE="unknown" ;;
    esac
+   { [ "$MODE" = dynblk ] || [ "$MODE" = vmdk ]; } || DYNBLK_DEVICE="none"
+   case "$ENCRYPTION" in none | luks) ;; *) ENCRYPTION="unknown" ;; esac
+   if [ "$ENCRYPTION" != luks ]; then
+      CRYPT_MAPPER="none"
+      LOOP_DEVICE="none"
+   else
+      case "$CRYPT_MAPPER" in
+      '' | none | *[!A-Za-z0-9_.+-]*) CRYPT_MAPPER="none" ;;
+      esac
+      case "$LOOP_DEVICE" in
+      none) ;;
+      /dev/loop*)
+         LOOP_INDEX=${LOOP_DEVICE#/dev/loop}
+         case "$LOOP_INDEX" in '' | *[!0-9]*) LOOP_DEVICE="none" ;; esac
+         ;;
+      *) LOOP_DEVICE="none" ;;
+      esac
+   fi
    case "$LEVEL" in
    ok)
-      if ! echo "$SESSION" | grep -q '^[0-9][0-9]*$' ||
+      if { [ "$MODE" != ventoy ] && ! echo "$SESSION" | grep -q '^[0-9][0-9]*$'; } ||
          { [ "$GENERATION" != "current" ] &&
            { [ "$GENERATION" != "old" ] || [ "$MODE" != "squashfs" ]; }; } ||
-         [ "$BOOTID" = "unknown" ] || [ -z "$BOOTID" ]; then
+         [ "$BOOTID" = "unknown" ] || [ -z "$BOOTID" ] ||
+         { { [ "$MODE" = dynblk ] || [ "$MODE" = vmdk ]; } &&
+           ! dynblk_device_ready "$DYNBLK_DEVICE"; }; then
          LEVEL="failed"
          GENERATION="none"
+         DYNBLK_DEVICE="none"
       else
-          IDENTITY=$(perch_store_identity "$STORE") || LEVEL="failed"
-          DEVICE=${IDENTITY%% *}
-          INODE=${IDENTITY#* }
+         IDENTITY=$(perch_store_identity "$STORE") || LEVEL="failed"
+         DEVICE=${IDENTITY%% *}
+         INODE=${IDENTITY#* }
          perch_store_is_writable "$STORE" && WRITABLE=1
          perch_store_is_durable "$STORE" && DURABLE=1
          if [ "$LEVEL" != "ok" ] || [ "$WRITABLE" != "1" ]; then
@@ -1937,12 +2950,14 @@ perch_state_publish() {
             DEVICE=0
             INODE=0
             GENERATION="none"
+            DYNBLK_DEVICE="none"
          fi
       fi
       ;;
    *)
       LEVEL="failed"
       GENERATION="none"
+      DYNBLK_DEVICE="none"
       ;;
    esac
    mkdir -p "$MINIOS_PERSISTENCE_RUNDIR" 2>/dev/null || return 1
@@ -1959,6 +2974,10 @@ perch_state_publish() {
          echo "sessions_device=$DEVICE"
          echo "sessions_inode=$INODE"
          echo "active_generation=${GENERATION:-none}"
+         echo "dynblk_device=$DYNBLK_DEVICE"
+         echo "encryption=$ENCRYPTION"
+         echo "crypt_mapper=$CRYPT_MAPPER"
+         echo "loop_device=$LOOP_DEVICE"
       } >"$TMP" 2>/dev/null && chmod 600 "$TMP" 2>/dev/null &&
          mv -f "$TMP" "$MINIOS_PERSISTENCE_RUNDIR/boot-state" 2>/dev/null
    ); then
@@ -1978,6 +2997,10 @@ perch_state_prepare() {
    MINIOS_PENDING_PERSISTENCE_GENERATION="$4"
    MINIOS_PENDING_PERSISTENCE_CHANGES="$5"
    MINIOS_PENDING_PERSISTENCE_CONF="${6:-}"
+   MINIOS_PENDING_PERSISTENCE_DYNBLK_DEVICE="${7:-none}"
+   MINIOS_PENDING_PERSISTENCE_ENCRYPTION="${8:-none}"
+   MINIOS_PENDING_PERSISTENCE_CRYPT_MAPPER="${9:-none}"
+   MINIOS_PENDING_PERSISTENCE_LOOP_DEVICE="${10:-none}"
 }
 
 perch_state_clear_pending() {
@@ -1987,6 +3010,10 @@ perch_state_clear_pending() {
    MINIOS_PENDING_PERSISTENCE_GENERATION=""
    MINIOS_PENDING_PERSISTENCE_CHANGES=""
    MINIOS_PENDING_PERSISTENCE_CONF=""
+   MINIOS_PENDING_PERSISTENCE_DYNBLK_DEVICE=""
+   MINIOS_PENDING_PERSISTENCE_ENCRYPTION=""
+   MINIOS_PENDING_PERSISTENCE_CRYPT_MAPPER=""
+   MINIOS_PENDING_PERSISTENCE_LOOP_DEVICE=""
 }
 
 perch_union_is_active() {
@@ -2060,8 +3087,12 @@ perch_state_commit() {
    fi
    if ! perch_state_publish ok "$MINIOS_PENDING_PERSISTENCE_MODE" \
       "$MINIOS_PENDING_PERSISTENCE_SESSION" \
-      "$MINIOS_PENDING_PERSISTENCE_STORE" \
-      "$MINIOS_PENDING_PERSISTENCE_GENERATION"; then
+       "$MINIOS_PENDING_PERSISTENCE_STORE" \
+       "$MINIOS_PENDING_PERSISTENCE_GENERATION" \
+       "$MINIOS_PENDING_PERSISTENCE_DYNBLK_DEVICE" \
+       "$MINIOS_PENDING_PERSISTENCE_ENCRYPTION" \
+       "$MINIOS_PENDING_PERSISTENCE_CRYPT_MAPPER" \
+       "$MINIOS_PENDING_PERSISTENCE_LOOP_DEVICE"; then
       boot_warning_notify error persistence "Persistence was active but its runtime authority could not be published."
       perch_state_publish failed "$MINIOS_PENDING_PERSISTENCE_MODE" \
          "$MINIOS_PENDING_PERSISTENCE_SESSION"
@@ -2099,7 +3130,11 @@ perch_state_preserve() {
    local NEW_ROOT="$1" DESTINATION="$1/run/initramfs/minios-persistence"
    [ -d "$MINIOS_PERSISTENCE_RUNDIR" ] || return 0
    mkdir -p "$DESTINATION" || return 1
-   chmod 700 "$DESTINATION" || return 1
+   if [ -f "$MINIOS_PERSISTENCE_RUNDIR/store-type" ]; then
+      chmod 755 "$DESTINATION" || return 1
+   else
+      chmod 700 "$DESTINATION" || return 1
+   fi
    cp -a "$MINIOS_PERSISTENCE_RUNDIR"/. "$DESTINATION"/ || return 1
    if [ -f "$DESTINATION/boot-state" ]; then
       chmod 600 "$DESTINATION/boot-state" || return 1
@@ -2111,7 +3146,11 @@ perch_state_stage_livekit() {
    [ -d "$MINIOS_PERSISTENCE_RUNDIR" ] || return 0
    rm -rf "$DESTINATION" || return 1
    mkdir -p "$DESTINATION" || return 1
-   chmod 700 "$DESTINATION" || return 1
+   if [ -f "$MINIOS_PERSISTENCE_RUNDIR/store-type" ]; then
+      chmod 755 "$DESTINATION" || return 1
+   else
+      chmod 700 "$DESTINATION" || return 1
+   fi
    cp -a "$MINIOS_PERSISTENCE_RUNDIR"/. "$DESTINATION"/ || return 1
    [ ! -f "$DESTINATION/boot-state" ] || chmod 600 "$DESTINATION/boot-state"
 }
@@ -2235,7 +3274,7 @@ session_metadata_select() {
 
 # Publish a session only after its persistence mount is active.
 session_conf_commit() {
-   local CONF="$1" SESSION="$2" MODE="$3" VERSION="$4" EDITION="$5" UNION="$6" SIZE="$7"
+   local CONF="$1" SESSION="$2" MODE="$3" VERSION="$4" EDITION="$5" UNION="$6" SIZE="$7" ENCRYPTION="${8:-none}"
    local INPUT TMP JSON
 
    INPUT="$CONF"
@@ -2243,7 +3282,8 @@ session_conf_commit() {
    TMP="${CONF}.tmp.$$"
    awk -v id="$SESSION" -v size="$SIZE" '
       /^default=/ || /^running=/ { next }
-      index($0, "session_mode[" id "]=") == 1 { next }
+       index($0, "session_mode[" id "]=") == 1 { next }
+       index($0, "session_encryption[" id "]=") == 1 { next }
       index($0, "session_version[" id "]=") == 1 { next }
       index($0, "session_edition[" id "]=") == 1 { next }
       index($0, "session_union[" id "]=") == 1 { next }
@@ -2255,7 +3295,8 @@ session_conf_commit() {
    {
       echo "default=$SESSION"
       echo "running=$SESSION"
-      echo "session_mode[$SESSION]=$MODE"
+       echo "session_mode[$SESSION]=$MODE"
+       [ "$ENCRYPTION" != luks ] || echo "session_encryption[$SESSION]=luks"
       [ -z "$VERSION" ] || echo "session_version[$SESSION]=$VERSION"
       [ -z "$EDITION" ] || echo "session_edition[$SESSION]=$EDITION"
       [ -z "$UNION" ] || echo "session_union[$SESSION]=$UNION"
@@ -2352,6 +3393,29 @@ squashfs_decimal() {
    esac
 }
 
+# A reset of a SquashFS session changes its RAM upper, not changes.sb. Keep the
+# snapshot's compatibility metadata until the runtime saver publishes a new
+# generation. Bind the requested new metadata to this boot only.
+squashfs_reset_pending() {
+   local CONF="$1" SESSION="$2" TMP="$1.reset.$$" BOOT VERSION EDITION
+   BOOT=$(cat "$MINIOS_BOOT_ID_FILE") || return 1
+   VERSION=$(config_value /etc/minios-release VERSION)
+   EDITION=$(config_value /etc/minios-release EDITION)
+   awk -v id="$SESSION" '
+      index($0,"session_reset_boot_id[" id "]=") == 1 ||
+      index($0,"session_reset_version[" id "]=") == 1 ||
+      index($0,"session_reset_edition[" id "]=") == 1 { next }
+      { print }
+   ' "$CONF" >"$TMP" || return 1
+   {
+      echo "session_reset_boot_id[$SESSION]=$BOOT"
+      echo "session_reset_version[$SESSION]=$VERSION"
+      echo "session_reset_edition[$SESSION]=$EDITION"
+   } >>"$TMP" || return 1
+   rm -f "$(dirname "$CONF")/session.json" || return 1
+   session_conf_replace "$CONF" "$TMP" || { rm -f "$TMP"; return 1; }
+}
+
 squashfs_upper_unwind() {
    local CHANGES="$1" STATUS=0 IMAGE
    IMAGE="$(dirname "$CHANGES")/.minios-upper-$MINIOS_SQUASHFS_SESSION.ext4"
@@ -2360,20 +3424,87 @@ squashfs_upper_unwind() {
    return "$STATUS"
 }
 
+squashfs_metadata_create() {
+   local CHANDIR="$1" SESSION="$2" UNION="$3"
+   local CONF CONF_TMP INPUT
+
+   CONF="$CHANDIR/session.conf"
+   CONF_TMP="${CONF}.tmp.$$"
+   INPUT="$CONF"
+   [ -f "$INPUT" ] || INPUT=/dev/null
+   awk -v id="$SESSION" '
+      index($0, "session_mode[" id "]=") == 1 { next }
+      index($0, "session_policy[" id "]=") == 1 { next }
+      index($0, "session_saved[" id "]=") == 1 { next }
+      index($0, "session_digest[" id "]=") == 1 { next }
+      index($0, "session_compressed[" id "]=") == 1 { next }
+      index($0, "session_uncompressed[" id "]=") == 1 { next }
+      index($0, "session_entries[" id "]=") == 1 { next }
+      index($0, "session_footprint[" id "]=") == 1 { next }
+      index($0, "session_generation[" id "]=") == 1 { next }
+      index($0, "session_union[" id "]=") == 1 { next }
+      { print }
+   ' "$INPUT" >"$CONF_TMP" || return 1
+   {
+      echo "session_mode[$SESSION]=squashfs"
+      echo "session_policy[$SESSION]=shutdown"
+      echo "session_generation[$SESSION]=0"
+      echo "session_union[$SESSION]=$UNION"
+   } >>"$CONF_TMP" || return 1
+   rm -f "$CHANDIR/session.json"
+   session_conf_replace "$CONF" "$CONF_TMP" || {
+      rm -f "$CONF_TMP"
+      return 1
+   }
+   sync
+}
+
 squashfs_generation_restore() {
-   local CHANGES="$1" ARTIFACT DIGEST COMPRESSED UNCOMPRESSED ENTRIES UNION
+   local CHANGES="$1" ARTIFACT DIGEST COMPRESSED UNCOMPRESSED ENTRIES UNION GENERATION
    local IMAGE IMAGE_BYTES INODES REQUIRED AVAILABLE ROOT SIZE ACTUAL PLAN
    ARTIFACT="$MINIOS_SQUASHFS_SESSION_DIR/changes.sb"
-   [ -f "$ARTIFACT" ] && [ ! -L "$ARTIFACT" ] || return 1
+   GENERATION=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" generation) || return 1
+   squashfs_decimal "$GENERATION" || return 1
+   UNION=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" union) || return 1
+   [ "$UNION" = "$(get_union_fs)" ] || [ -n "${PERCHRESET:-}" ] || return 1
+   if [ "$GENERATION" = 0 ]; then
+      [ ! -e "$ARTIFACT" ] && [ ! -L "$ARTIFACT" ] || return 1
+      if awk -v id="$MINIOS_SQUASHFS_SESSION" '
+         index($0, "session_digest[" id "]=") == 1 ||
+         index($0, "session_compressed[" id "]=") == 1 ||
+         index($0, "session_uncompressed[" id "]=") == 1 ||
+         index($0, "session_entries[" id "]=") == 1 ||
+         index($0, "session_footprint[" id "]=") == 1 { found=1 }
+         END { exit !found }
+      ' "$MINIOS_SQUASHFS_CONF"; then
+         return 1
+      fi
+      IMAGE_BYTES=67108864
+      INODES=8192
+   else
+      [ -f "$ARTIFACT" ] && [ ! -L "$ARTIFACT" ] || return 1
+   fi
+   IMAGE="$(dirname "$CHANGES")/.minios-upper-$MINIOS_SQUASHFS_SESSION.ext4"
+   if [ "$GENERATION" = 0 ]; then
+      truncate -s "$IMAGE_BYTES" "$IMAGE" || return 1
+      mke2fs -q -t ext4 -F -m 0 -N "$INODES" -O '^has_journal' \
+         "$IMAGE" || return 1
+      mount -o loop,rw,noatime,nodiratime,errors=remount-ro \
+         "$IMAGE" "$CHANGES" || return 1
+      rmdir "$CHANGES/lost+found" 2>/dev/null || return 1
+      if [ "$UNION" = overlayfs ]; then
+         mkdir "$CHANGES/changes" "$CHANGES/workdir" || return 1
+      fi
+      SQUASHFS_ACTIVE_GENERATION=current
+      return 0
+   fi
    DIGEST=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" digest) || return 1
    COMPRESSED=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" compressed) || return 1
    UNCOMPRESSED=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" uncompressed) || return 1
    ENTRIES=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" entries) || return 1
-   UNION=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$MINIOS_SQUASHFS_SESSION" union) || return 1
    squashfs_decimal "$COMPRESSED" && squashfs_decimal "$UNCOMPRESSED" &&
       squashfs_decimal "$ENTRIES" && [ "$COMPRESSED" != "0" ] || return 1
    echo "$DIGEST" | grep -q '^[0-9a-f][0-9a-f]*$' && [ "${#DIGEST}" -eq 64 ] || return 1
-   [ "$UNION" = "$(get_union_fs)" ] || return 1
    PLAN=$(awk -v bytes="$UNCOMPRESSED" -v entries="$ENTRIES" '
       BEGIN {
          image = bytes * 2 + entries * 8192 + 67108864
@@ -2392,7 +3523,6 @@ squashfs_generation_restore() {
    SIZE=$(wc -c <"$ARTIFACT" 2>/dev/null | tr -d ' ') || return 1
    [ "$SIZE" = "$COMPRESSED" ] || return 1
    [ "$(LC_ALL=C sha256sum "$ARTIFACT" 2>/dev/null | awk 'NR == 1 { print $1 }')" = "$DIGEST" ] || return 1
-   IMAGE="$(dirname "$CHANGES")/.minios-upper-$MINIOS_SQUASHFS_SESSION.ext4"
    truncate -s "$IMAGE_BYTES" "$IMAGE" || return 1
    mke2fs -q -t ext4 -F -m 0 -N "$INODES" -O '^has_journal' \
       "$IMAGE" || return 1
@@ -2416,144 +3546,11 @@ squashfs_generation_restore() {
    SQUASHFS_ACTIVE_GENERATION="current"
 }
 
-# ---------------------------------------------------------------------------
-# perchformat=1: build the persistence image from the boot menu
-#
-# A GRUB menu entry passes perchformat=1 so a still blank image can be turned
-# into ext4 here, instead of requiring another operating system to prepare the
-# USB stick. Anything that already carries a filesystem or a partition table is
-# refused, so formatting can only ever touch a store with no data on it.
-# ---------------------------------------------------------------------------
-
-perch_format_requested() {
-   [ "$(cmdline_value perchformat)" = "1" ]
-}
-
-# $1 = file or block device
-perch_target_is_blank() {
-   [ -z "$(device_tag "$1" TYPE)" ] && [ -z "$(device_tag "$1" PTTYPE)" ]
-}
-
-# Format one blank target as the ext4 persistence store MiniOS greps for.
-# $1 = file or block device
-perch_format_target() {
-   local TARGET="$1" BYTES MIN="${MINIOS_PERCH_FORMAT_MIN_BYTES:-268435456}"
-
-   if ! command -v mke2fs >/dev/null 2>&1; then
-      echo_yellow_star
-      echo "perchformat: mke2fs is unavailable, $(basename "$TARGET") was not formatted"
-      return 1
-   fi
-   if ! perch_target_is_blank "$TARGET"; then
-      echo_yellow_star
-      echo "perchformat: $(basename "$TARGET") already carries a filesystem, leaving it alone"
-      return 1
-   fi
-   if [ -f "$TARGET" ]; then
-      BYTES=$(du -b "$TARGET" 2>/dev/null | awk '{print $1; exit}')
-      case "$BYTES" in
-      '' | *[!0-9]*) BYTES=0 ;;
-      esac
-      if [ "$BYTES" -lt "$MIN" ]; then
-         echo_yellow_star
-         echo "perchformat: $(basename "$TARGET") is only ${BYTES} bytes, need at least ${MIN}"
-         return 1
-      fi
-   fi
-   echo_yellow_star
-   echo "perchformat: formatting $(basename "$TARGET") as ext4 with label persistence"
-   if ! mke2fs -q -t ext4 -F -m 0 -O '^has_journal' -L persistence "$TARGET" >/dev/null 2>&1; then
-      echo_red_star
-      echo "perchformat: mke2fs failed on $(basename "$TARGET")"
-      return 1
-   fi
-   return 0
-}
-
-# Emit every *.dat image on a mounted Ventoy partition, the ones Ventoy's own
-# configuration names first.
-# $1 = mounted Ventoy partition
-perch_ventoy_dat_candidates() {
-   local MNT="$1" CFG RAW RESOLVED
-
-   for CFG in "$MNT/ventoy/ventoy.json" "$MNT/ventoy/ventoy.conf" "$MNT/ventoy.conf"; do
-      [ -f "$CFG" ] || continue
-      grep -o '"[^" ]*\.dat"' "$CFG" 2>/dev/null | tr -d '"' |
-         while IFS= read -r RAW; do
-            [ -n "$RAW" ] || continue
-            for RESOLVED in "$MNT/${RAW#/}" "$MNT/${RAW#/ventoy/}"; do
-               if [ -f "$RESOLVED" ]; then
-                  printf '%s\n' "$RESOLVED"
-                  break
-               fi
-            done
-         done
-   done
-   find "$MNT" -maxdepth 4 -type f -name '*.dat' 2>/dev/null
-}
-
-# Locate the persistence image on the Ventoy partition. Ventoy reads its own
-# configuration for that image, but a blank one still needs ext4, which a GRUB
-# boot option can ask for here. The partition stays mounted so the image can be
-# loop mounted afterwards.
-# Prints the image path when one can be used, returns 1 when there is none.
-perch_ventoy_dat_image() {
-   local PART MNT OPTS CANDIDATES CANDIDATE USED=""
-
-   PART=$(blkid -t LABEL=Ventoy -o device -c /dev/null 2>/dev/null | sed -n 1p)
-   [ -n "$PART" ] || return 1
-   # Without MEMORY (or an explicit mount point) this is not an initramfs boot:
-   # never go probing block devices from somewhere that is not MiniOS.
-   MNT="${MINIOS_VENTOY_MNT:-}"
-   if [ -z "$MNT" ]; then
-      [ -n "${MEMORY:-}" ] || return 1
-      MNT="$MEMORY/ventoy"
-   fi
-   mkdir -p "$MNT" 2>/dev/null || return 1
-
-   OPTS="ro"
-   perch_format_requested && OPTS="rw"
-   if ! mount -o "$OPTS" "$PART" "$MNT" >/dev/null 2>&1; then
-      echo_yellow_star
-      echo "perchformat: cannot mount Ventoy partition $PART ($OPTS), no image found"
-      return 1
-   fi
-
-   CANDIDATES=$(perch_ventoy_dat_candidates "$MNT")
-   # The list is newline separated; read it as is so paths survive whole.
-   while IFS= read -r CANDIDATE; do
-      [ -n "$CANDIDATE" ] || continue
-      if perch_format_requested && perch_format_target "$CANDIDATE" >&2; then
-         USED="$CANDIDATE"
-         break
-      fi
-      if [ "$(device_tag "$CANDIDATE" LABEL)" = "persistence" ]; then
-         USED="$CANDIDATE"
-         break
-      fi
-   done <<-PERCH_DAT_EOF
-$CANDIDATES
-PERCH_DAT_EOF
-
-   if [ -z "$USED" ]; then
-      umount "$MNT" 2>/dev/null || true
-      return 1
-   fi
-   printf '%s\n' "$USED"
-}
-
-# Activate persistent changes
-# $1 = data directory
-# $2 = target changes directory
-#
-# Adopt a pre-created filesystem image file as the changes layer.
-# Typical setup on the USB stick:
-#     dd if=/dev/zero of=minios.dat bs=1M count=8192
-#     mkfs.ext4 -L persistent minios.dat
-# The "persistent" label is what MiniOS greps for, so an unlabelled image is
-# still used but announced, never silently ignored.
+# A pre-created ext4 image file is the simplest persistence to set up: it
+# survives a USB stick being wiped of partitions. Adopt one before any session
+# logic so a hand-made image always wins.
 # $1 = changes directory
-# $2... = candidate image paths
+# $2.. = candidate image files, tried in order
 user_image_changes() {
    local CHANGES="$1"
    shift
@@ -2562,12 +3559,6 @@ user_image_changes() {
    for CANDIDATE in "$@"; do
       [ -f "$CANDIDATE" ] || continue
       TYPE=$(device_tag "$CANDIDATE" TYPE)
-      # perchformat=1 turns a still blank image into the store we can use.
-      if [ -z "$TYPE" ] && perch_format_requested; then
-         if perch_format_target "$CANDIDATE"; then
-            TYPE=$(device_tag "$CANDIDATE" TYPE)
-         fi
-      fi
       case "$TYPE" in
       ext2 | ext3 | ext4) ;;
       *)
@@ -2584,7 +3575,6 @@ user_image_changes() {
          echo "Mounting changes from $(basename "$CANDIDATE") (label '$LABEL')"
       fi
       if mount -o loop,errors=remount-ro "$CANDIDATE" "$CHANGES"; then
-         MINIOS_CHANGES_IMAGE="$CANDIDATE"
          return 0
       fi
       boot_warning_notify error persistence "Changes image $(basename "$CANDIDATE") could not be mounted."
@@ -2594,24 +3584,54 @@ user_image_changes() {
    return 1
 }
 
-# $1 = changes directory
+# Activate persistent changes
+# $1 = data directory
 # $2 = target changes directory
 #
 persistent_changes() {
    debug_log "persistent_changes" "$*"
-   local DATA CHANGES DRIVE CHANDIR PERCHDIR PERCHSIZE PERCHFILE FS_TYPE PERCHFILE_EXISTS SPECIFIED AVAILABLE_SPACE MAX_SIZE MOUNT_OPTS PERCHMODE ACTION PERCHSESSION CURRENT_SIZE CURRENT_USAGE NEW_SESSION AUTO_RESUME VENTOYDAT
+   local DATA CHANGES DRIVE CHANDIR PERCHDIR PERCHSIZE PERCHSIZE_SPECIFIED PERCHCOMP PERCHFILE FS_TYPE PERCHFILE_EXISTS SPECIFIED AVAILABLE_SPACE MAX_SIZE MOUNT_OPTS PERCHMODE PERCHENCRYPT ACTION PERCHSESSION CURRENT_SIZE CURRENT_USAGE NEW_SESSION AUTO_RESUME DYNBLK_DEVICE CRYPT_MAPPER LOOP_DEVICE LUKS_PASSWORD LUKS_SECRET LUKS_CONFIRM LUKS_TRACE_WAS_ENABLED LUKS_TTY_OPEN PERCHRESET
+   local PERCHTORAM PERCHRAM PERCHSOURCE PERCHDEVICE PERCHNEXT PERCHSELECT PERCHMEDIA PERCHREL PERCHSTAGED=false
 
    DATA="$1"
    CHANGES="$2"
+   DYNBLK_DEVICE="none"
+   CRYPT_MAPPER="none"
+   LOOP_DEVICE="none"
+   LUKS_TTY_OPEN=false
    perch_state_clear_pending
    MINIOS_SQUASHFS_SESSION=""
    rm -f "$MINIOS_PERSISTENCE_RUNDIR/boot-state" 2>/dev/null
+   MINIOS_VENTOY_PERSISTENCE=false
+   if ventoy_perch_requested; then
+      mkdir -p "$CHANGES" || return 1
+      ventoy_persistent_changes "$CHANGES" || fatal "Cannot prepare Ventoy persistent changes"
+      return
+   fi
    PERCHDIR="$(cmdline_value perchdir)"
+   PERCHSELECT="$PERCHDIR"
    AUTO_RESUME="false"
    [ "$PERCHDIR" = "resume" ] && AUTO_RESUME="true"
    PERCHMODE="$(cmdline_value perchmode)"
+   PERCHENCRYPT="$(cmdline_value perchencrypt)"
+   : "${PERCHENCRYPT:=none}"
+   if ! block_session_available "$PERCHMODE"; then
+      if secure_boot_enabled && { [ "$PERCHMODE" = dynblk ] || [ "$PERCHMODE" = vmdk ]; }; then
+         boot_warning_notify warning mode \
+            "$PERCHMODE persistence is unavailable while Secure Boot is enabled; using the standard persistence mode."
+      else
+         boot_warning_notify warning mode \
+            "DynBlk is unavailable in this initramfs; using the standard persistence mode."
+      fi
+      PERCHMODE="native"
+   fi
    PERCHSIZE="$(cmdline_value perchsize)"
+   PERCHSIZE_SPECIFIED="false"
+   [ -z "$PERCHSIZE" ] || PERCHSIZE_SPECIFIED="true"
    : "${PERCHSIZE:=0}"
+   PERCHCOMP="$(cmdline_value perchcomp)"
+   : "${PERCHCOMP:=none}"
+   PERCHTORAM="$(perchtoram_mode)"
 
    # Parse size with units (MB, GB, TB) and convert to MB
    parse_size() {
@@ -2712,50 +3732,127 @@ persistent_changes() {
       echo "- mounting persistent changes"
       # errors=remount-ro turns a full backing device into a read-only inner
       # filesystem instead of corruption when writes start failing.
-      mount -o loop,errors=remount-ro "$1" "$CHANGES" || {
+       mount -o loop,noatime,errors=remount-ro "$1" "$CHANGES" || {
          boot_warning_notify error persistence "Session #$PERCHDIR: cannot mount persistent changes."
          return 1
       }
    }
 
    calculate_perch_size() {
-      AVAILABLE_SPACE=$(df -P "$CHANDIR" | tail -n 1 | awk '{print $4}')
-      AVAILABLE_SPACE=$((AVAILABLE_SPACE / 1024))
+      local DYN_LIMIT
 
-      if { [ "$PERCHMODE" = "raw" ] || [ "$PERCHMODE" = "luks" ]; } && [ -e "$CHANDIR/$PERCHFILE" ]; then
+      AVAILABLE_SPACE=$(perch_free_mb "$CHANDIR")
+
+      if [ "$PERCHMODE" = "raw" ] && [ -n "$PERCHFILE_EXISTS" ]; then
          CURRENT_USAGE=$(du -m "$CHANDIR/$PERCHFILE" | awk '{print $1}')
          AVAILABLE_SPACE=$((AVAILABLE_SPACE + CURRENT_USAGE))
       fi
 
-      if [ "$PERCHSIZE" = "0" ] && [ ! -e "$CHANDIR/$PERCHFILE" ]; then
-         if [ "$PERCHMODE" = "dynfilefs" ]; then
-            PERCHSIZE="auto"
-         else
-            PERCHSIZE=4000
-         fi
-      fi
-
-      # Keep a safety reserve free so creating or growing the container does not
+      # Keep a safety reserve free so creating or growing persistence does not
       # consume the last bytes of the device (see perch_reserve_mb).
       MAX_SIZE=$((AVAILABLE_SPACE - $(perch_reserve_mb)))
       [ "$MAX_SIZE" -lt 0 ] && MAX_SIZE=0
 
-      # Limit maximum size to 1TB (1,000,000 MB)
-      [ "$MAX_SIZE" -gt 1000000 ] && MAX_SIZE=1000000
+      case "$PERCHMODE" in
+      dynfilefs)
+         local MEM_TOTAL_KB STORED_SIZE=0
 
-      if [ "$PERCHSIZE" = "auto" ]; then
-         PERCHSIZE=$((MAX_SIZE / 1000 * 1000))
-         [ "$PERCHSIZE" -gt 0 ] || PERCHSIZE=$MAX_SIZE
-      elif [ "$PERCHSIZE" -gt "$MAX_SIZE" ]; then
-         echo "- persistent changes size ${PERCHSIZE}MB exceeds available space"
-         echo "- using maximum available size ${MAX_SIZE}MB"
-         PERCHSIZE=$MAX_SIZE
-      fi
+         # Use up to 16 GiB after the reserve, leaving room for metadata.
+         # An explicit size may exceed free space because the parts grow on demand.
+         case "$PERCHSIZE" in
+         '' | *[!0-9]*) PERCHSIZE=0 ;;
+         0*) PERCHSIZE=${PERCHSIZE#"${PERCHSIZE%%[!0]*}"}; : "${PERCHSIZE:=0}" ;;
+         esac
+         if [ -n "$PERCHFILE_EXISTS" ]; then
+            # Resume at the stored size unless growth was requested.
+            if [ "$PERCHSIZE_SPECIFIED" != true ] || [ "$PERCHSIZE" = "0" ]; then
+               PERCHSIZE=0
+               return
+            fi
+            STORED_SIZE=$(sed -n "s/^session_size\[$PERCHDIR\]=//p" \
+               "$CHANDIR/session.conf" 2>/dev/null)
+            case "$STORED_SIZE" in '' | *[!0-9]*) STORED_SIZE=0 ;; esac
+         elif [ "$PERCHSIZE" = "0" ]; then
+            PERCHSIZE_SPECIFIED=false
+            PERCHSIZE=$MAX_SIZE
+            if [ "$PERCHSIZE" -ge $((16384 + 16384 / 256 + 1)) ]; then
+               PERCHSIZE=16384
+            elif [ "$PERCHSIZE" -gt 0 ]; then
+               PERCHSIZE=$(((PERCHSIZE - 1) * 256 / 257))
+            fi
+         fi
 
-      # Do not derive FS_TYPE in this shared helper. Fixed single-file callers
-      # that need the FAT32 limit set it before calling calculate_perch_size.
-      # DynFileFS deliberately leaves it unset: -p 4000 splits physical storage
-      # into FAT32-safe files while -s may expose a larger logical filesystem.
+         MEM_TOTAL_KB=$(awk '/^MemTotal:/ && $2 ~ /^[0-9]+$/ { print $2; exit }' \
+            "$MINIOS_PROC_MEMINFO" 2>/dev/null)
+         # Budget 1/8 of RAM for the format-600 cache and block map.
+         DYN_LIMIT=$(awk -v memory_kib="$MEM_TOTAL_KB" -v free_mib="$MAX_SIZE" \
+            -v existing="$PERCHFILE_EXISTS" -v explicit="$PERCHSIZE_SPECIFIED" '
+            function fits(size, roots, cache, disk) {
+               roots = int((size + 1) / 2)
+               cache = roots < 8192 ? roots : 8192
+               if (memory_kib != "" && 4 * 1048576 + cache * 5120 + size * 640 > memory_kib * 128)
+                  return 0
+               if (explicit != "true") return 1
+               # Thin volumes need space for metadata and initial writes.
+               disk = 1048576 + 32 * roots
+               if (existing != "true")
+                  disk += (size < 64 ? size : 64) * 1048576
+               return disk <= free_mib * 1048576
+            }
+            BEGIN {
+               low = 0
+               high = 2000000 # Capacity ceiling for the bundled i686 helper.
+               while (low < high) {
+                  size = int((low + high + 1) / 2)
+                  if (fits(size)) low = size
+                  else high = size - 1
+               }
+               printf "%d\n", low
+            }')
+         : "${DYN_LIMIT:=0}"
+
+         if ! [ "$PERCHSIZE" -le "$DYN_LIMIT" ] 2>/dev/null; then
+            echo "- persistent changes size ${PERCHSIZE}MB exceeds DynFileFS safe limit"
+            echo "- using maximum safe size ${DYN_LIMIT}MB"
+            PERCHSIZE=$DYN_LIMIT
+         fi
+         # Keep the recorded size when the volume does not grow.
+         if [ -n "$PERCHFILE_EXISTS" ] && [ "$PERCHSIZE" -le "$STORED_SIZE" ]; then
+            PERCHSIZE=0
+         fi
+         ;;
+      dynblk | vmdk)
+         # Auto: up to 16 GiB after the reserve. Explicit sizes may exceed free space.
+         DYN_LIMIT=$(dynblk limits --format "$PERCHMODE" 2>/dev/null |
+            sed -n 's/^max_capacity_mib: //p')
+         case "$DYN_LIMIT" in
+         '' | *[!0-9]*) DYN_LIMIT=524288 ;; # Older CLI compatibility only.
+         esac
+         [ "$DYN_LIMIT" -gt 0 ] || DYN_LIMIT=524288
+         if [ "$PERCHSIZE" = "0" ] && [ -z "$PERCHFILE_EXISTS" ]; then
+            PERCHSIZE=$MAX_SIZE
+            [ "$PERCHSIZE" -gt 16384 ] && PERCHSIZE=16384
+         fi
+         if [ "$PERCHSIZE" -gt "$DYN_LIMIT" ]; then
+            echo "- persistent changes size ${PERCHSIZE}MB exceeds DynBlk limit, using ${DYN_LIMIT}MB"
+            PERCHSIZE=$DYN_LIMIT
+         fi
+         ;;
+      *)
+         if [ "$PERCHSIZE" = "0" ] && [ -z "$PERCHFILE_EXISTS" ]; then
+            PERCHSIZE=4000
+         fi
+         [ "$MAX_SIZE" -gt 1000000 ] && MAX_SIZE=1000000
+         if [ "$PERCHSIZE" -gt "$MAX_SIZE" ]; then
+            echo "- persistent changes size ${PERCHSIZE}MB exceeds available space"
+            echo "- using maximum available size ${MAX_SIZE}MB"
+            PERCHSIZE=$MAX_SIZE
+         fi
+         ;;
+      esac
+
+      # Fixed single-file callers that need the FAT32 limit set FS_TYPE before
+      # calling this helper. DynFileFS uses FAT32-safe split files instead.
       if [ "$FS_TYPE" = "vfat" ] && [ "$PERCHSIZE" -gt 4000 ]; then
          echo "- persistent changes size ${PERCHSIZE}MB exceeds FAT32 limit, using 4000MB"
          PERCHSIZE=4000
@@ -2772,16 +3869,198 @@ persistent_changes() {
       UNION=$(get_union_fs)
       SESSIONS="$CHANDIR/session.conf"
 
-      if [ "$PERCHMODE" = "dynfilefs" ]; then
+      case "$PERCHMODE" in
+      dynfilefs | dynblk | vmdk)
          EXISTING_SIZE=$(sed -n "s/^session_size\[$PERCHDIR\]=//p" "$SESSIONS" 2>/dev/null)
          if { [ -z "$PERCHSIZE" ] || [ "$PERCHSIZE" = "0" ]; } && [ -n "$EXISTING_SIZE" ]; then
             PERCHSIZE="$EXISTING_SIZE"
          fi
-      fi
+         ;;
+      esac
 
-      session_conf_commit "$SESSIONS" "$PERCHDIR" "$PERCHMODE" "$VERSION" "$EDITION" "$UNION" "$PERCHSIZE" || return 1
-      perch_state_prepare "$PERCHMODE" "$PERCHDIR" "$CHANDIR" current "$CHANGES"
+      session_reset_recover "$CHANGES" "$SESSIONS" || return 1
+      if [ -n "$PERCHRESET" ]; then
+         mountpoint -q "$CHANGES" || return 1
+         session_reset_prepare "$CHANGES" "$PERCHRESET" "$UNION" "$SESSIONS" || return 1
+      fi
+      if ! session_conf_commit "$SESSIONS" "$PERCHDIR" "$PERCHMODE" "$VERSION" "$EDITION" "$UNION" "$PERCHSIZE" "$PERCHENCRYPT"; then
+         session_reset_recover "$CHANGES" "$SESSIONS" || true
+         return 1
+      fi
+      if [ -n "$PERCHRESET" ]; then
+         session_reset_finish "$CHANGES" || return 1
+         PERCHRESET=""
+      fi
+      perch_state_prepare "$PERCHMODE" "$PERCHDIR" "$CHANDIR" current "$CHANGES" "" "$DYNBLK_DEVICE" "$PERCHENCRYPT" "$CRYPT_MAPPER" "$LOOP_DEVICE"
       touch "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+   }
+
+   luks_secret_read() {
+      local READ_STATUS
+      printf '%s' "$1" >"$MINIOS_PERSISTENCE_TTY_OUTPUT" || return 1
+      stty -echo <&9 || return 1
+      IFS= read -r LUKS_SECRET <&9
+      READ_STATUS=$?
+      stty echo <&9 || return 1
+      printf '\n' >"$MINIOS_PERSISTENCE_TTY_OUTPUT" || return 1
+      return "$READ_STATUS"
+   }
+
+   luks_secret_begin() {
+      LUKS_TRACE_WAS_ENABLED=""
+      case "$-" in *x*)
+         LUKS_TRACE_WAS_ENABLED=1
+         set +x
+         ;;
+      esac
+      exec 9<"$MINIOS_PERSISTENCE_TTY" || {
+         [ -z "$LUKS_TRACE_WAS_ENABLED" ] || set -x
+         return 1
+      }
+      LUKS_TTY_OPEN=true
+   }
+
+   luks_secret_end() {
+      if [ "$LUKS_TTY_OPEN" = true ]; then
+         stty echo <&9 2>/dev/null || true
+         exec 9>&-
+         LUKS_TTY_OPEN=false
+      fi
+      unset LUKS_SECRET LUKS_CONFIRM
+      [ -z "$LUKS_TRACE_WAS_ENABLED" ] || set -x
+   }
+
+   luks_attach_loop() {
+      local LOOP_INDEX
+      LOOP_DEVICE=$(losetup --find --show -- "$1" 2>/dev/null) || return 1
+      case "$LOOP_DEVICE" in
+      /dev/loop*)
+         LOOP_INDEX=${LOOP_DEVICE#/dev/loop}
+         case "$LOOP_INDEX" in '' | *[!0-9]*) LOOP_DEVICE=none; return 1 ;; esac
+         ;;
+      *) LOOP_DEVICE=none; return 1 ;;
+      esac
+   }
+
+   luks_detach_loop() {
+      [ "$LOOP_DEVICE" != none ] || return 0
+      losetup --detach "$LOOP_DEVICE" 2>/dev/null || return 1
+      LOOP_DEVICE=none
+   }
+
+   luks_close() {
+      [ "$CRYPT_MAPPER" != none ] || return 0
+      cryptsetup close "$CRYPT_MAPPER" 2>/dev/null || return 1
+      CRYPT_MAPPER=none
+   }
+
+   luks_create_open() {
+      local SOURCE="$1"
+      CRYPT_MAPPER="minios-perch-$PERCHDIR"
+      luks_secret_begin || return 1
+      luks_secret_read "Create encryption password: " || {
+         luks_secret_end
+         return 1
+      }
+      LUKS_PASSWORD="$LUKS_SECRET"
+      unset LUKS_SECRET
+      luks_secret_read "Confirm encryption password: " || {
+         luks_secret_end
+         unset LUKS_PASSWORD
+         return 1
+      }
+      LUKS_CONFIRM="$LUKS_SECRET"
+      unset LUKS_SECRET
+      if [ -z "$LUKS_PASSWORD" ] || [ "$LUKS_PASSWORD" != "$LUKS_CONFIRM" ]; then
+         echo "Encryption passwords did not match" >&2
+         luks_secret_end
+         unset LUKS_PASSWORD
+         return 1
+      fi
+      if ! printf '%s' "$LUKS_PASSWORD" | cryptsetup luksFormat --type luks2 --batch-mode --key-file - "$SOURCE" ||
+         ! printf '%s' "$LUKS_PASSWORD" | cryptsetup open --type luks --key-file - "$SOURCE" "$CRYPT_MAPPER"; then
+         luks_secret_end
+         unset LUKS_PASSWORD
+         CRYPT_MAPPER=none
+         return 1
+      fi
+      luks_secret_end
+      luks_mapper_ready "$CRYPT_MAPPER"
+   }
+
+   luks_open_with_password() (
+      # Reopening after growth runs after the password prompt restored xtrace.
+      # Limit trace suppression to the commands that consume the secret.
+      set +x
+      local SOURCE="$1" ERROR STATUS
+      [ -n "$LUKS_PASSWORD" ] || return 1
+      ERROR=$(printf '%s' "$LUKS_PASSWORD" |
+         cryptsetup open --type luks --key-file - "$SOURCE" "$CRYPT_MAPPER" 2>&1) && return 0
+      STATUS=$?
+      # The Session Manager shipped in MiniOS 6.0.0 includes a trailing newline.
+      # Try those bytes only when cryptsetup reports a bad passphrase.
+      if [ "$STATUS" -eq 2 ]; then
+         printf '%s\n' "$LUKS_PASSWORD" |
+            cryptsetup open --type luks --key-file - "$SOURCE" "$CRYPT_MAPPER"
+      else
+         [ -z "$ERROR" ] || printf '%s\n' "$ERROR" >&2
+         return "$STATUS"
+      fi
+   )
+
+   # Returns 2 only when all passphrase attempts were rejected. Callers release
+   # their backend resources before turning that result into a fatal boot stop.
+   luks_open_existing() {
+      local SOURCE="$1" ATTEMPT=1 STATUS
+      CRYPT_MAPPER="minios-perch-$PERCHDIR"
+      luks_secret_begin || return 1
+      while [ "$ATTEMPT" -le 3 ]; do
+         luks_secret_read "Unlock encrypted persistent changes (attempt $ATTEMPT/3): " || {
+            luks_secret_end
+            CRYPT_MAPPER=none
+            return 1
+         }
+         LUKS_PASSWORD="$LUKS_SECRET"
+         unset LUKS_SECRET
+         if luks_open_with_password "$SOURCE"; then
+            luks_secret_end
+            luks_mapper_ready "$CRYPT_MAPPER" && return 0
+            CRYPT_MAPPER=none
+            unset LUKS_PASSWORD
+            return 1
+         else
+            STATUS=$?
+         fi
+         unset LUKS_PASSWORD
+         if [ "$STATUS" -ne 2 ]; then
+            luks_secret_end
+            CRYPT_MAPPER=none
+            return "$STATUS"
+         fi
+         ATTEMPT=$((ATTEMPT + 1))
+      done
+      luks_secret_end
+      CRYPT_MAPPER=none
+      return 2
+   }
+
+   luks_reopen() {
+      local SOURCE="$1"
+      CRYPT_MAPPER="minios-perch-$PERCHDIR"
+      luks_open_with_password "$SOURCE" || {
+         CRYPT_MAPPER=none
+         return 1
+      }
+      luks_mapper_ready "$CRYPT_MAPPER"
+   }
+
+   luks_unwind() {
+      local STATUS=0
+      umount "$CHANGES" 2>/dev/null || true
+      luks_close || STATUS=1
+      luks_detach_loop || STATUS=1
+      unset LUKS_PASSWORD
+      return "$STATUS"
    }
 
    native_mode() {
@@ -2794,10 +4073,16 @@ persistent_changes() {
       FS="$(device_bestfs "$DRIVE")"
       if [ "$FS" = "ntfs3" ] || [ "$FS" = "ntfs-3g" ] || [ "$FS" = "vfat" ] || [ "$FS" = "exfat" ]; then
          echo_yellow_star
-         echo "Native mode not supported on $FS filesystem, using DynFileFS"
          # This is expected documented behaviour on non-POSIX media; no warning
          # record is written since it is not an unplanned event.
-         dynfilefs_mode
+         if dynblk_available; then
+            echo "Native mode not supported on $FS filesystem, using DynBlk"
+            PERCHMODE=dynblk
+            dynblk_mode
+         else
+            echo "Native mode not supported on $FS filesystem, using DynFileFS"
+            dynfilefs_mode
+         fi
          return
       fi
 
@@ -2820,27 +4105,155 @@ persistent_changes() {
             boot_warning_notify error persistence "Session #$PERCHDIR: cannot bind native persistent changes."
          fi
       else
-         boot_warning_notify warning mode \
-            "Native mode failed, falling back to DynFileFS."
-         dynfilefs_mode
+         if dynblk_available; then
+            boot_warning_notify warning mode \
+               "Native mode failed, falling back to DynBlk."
+            PERCHMODE=dynblk
+            dynblk_mode
+         else
+            boot_warning_notify warning mode \
+               "Native mode failed, falling back to DynFileFS."
+            dynfilefs_mode
+         fi
       fi
    }
 
    dynfilefs_mode() {
+      local OPEN_STATUS CURRENT_BYTES TARGET_BYTES RETRY NEW_CONTAINER=false
       PERCHMODE="dynfilefs"
       PERCHFILE="$PERCHDIR/changes.dat"
       [ -e "$CHANDIR/$PERCHFILE" ] && PERCHFILE_EXISTS="true"
+      [ -n "$PERCHFILE_EXISTS" ] || NEW_CONTAINER=true
       calculate_perch_size
-      if [ -z "$PERCHFILE_EXISTS" ] && [ "$PERCHSIZE" -le 0 ]; then
-         if [ "$NEW_SESSION" = "true" ]; then
-            rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
-         fi
+      if [ "$NEW_CONTAINER" = true ] && [ "$PERCHSIZE" -le 0 ]; then
+         [ "$NEW_SESSION" = true ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
          perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
             "Session #$PERCHDIR: no space is available for a DynFileFS container; continuing in memory."
          return
       fi
+
+      if [ "$PERCHENCRYPT" = luks ]; then
+         if ! luks_layer_available || ! command -v losetup >/dev/null 2>&1; then
+            [ "$NEW_SESSION" = true ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: encrypted DynFileFS persistence is unavailable."
+            return
+         fi
+         modprobe dm-crypt 2>/dev/null || true
+         MOUNT_OPTS="-f $CHANDIR/$PERCHFILE -m $CHANGES -p 4000"
+         [ "$NEW_CONTAINER" != true ] || MOUNT_OPTS="$MOUNT_OPTS -s $PERCHSIZE"
+         @mount.dynfilefs $MOUNT_OPTS || {
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: DynFileFS backend did not start."
+            return
+         }
+         [ -e "$CHANGES/virtual.dat" ] || {
+            umount "$CHANGES" 2>/dev/null || true
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: DynFileFS container did not appear."
+            return
+         }
+         luks_attach_loop "$CHANGES/virtual.dat" || {
+            umount "$CHANGES" 2>/dev/null || true
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: cannot attach DynFileFS virtual image."
+            return
+         }
+         if [ "$NEW_CONTAINER" = true ]; then
+            if ! luks_create_open "$LOOP_DEVICE" ||
+               ! mke2fs -t ext4 -F "/dev/mapper/$CRYPT_MAPPER" >/dev/null 2>&1; then
+               luks_unwind || true
+               umount "$CHANGES" 2>/dev/null || true
+               rm -f -- "$CHANDIR/$PERCHFILE" "$CHANDIR/$PERCHFILE".*
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted DynFileFS persistence could not be created."
+               return
+            fi
+         else
+            luks_open_existing "$LOOP_DEVICE"
+            OPEN_STATUS=$?
+            if [ "$OPEN_STATUS" -eq 2 ]; then
+               luks_detach_loop || true
+               umount "$CHANGES" 2>/dev/null || true
+               fatal "Incorrect password for encrypted persistence session #$PERCHDIR"
+               return
+            elif [ "$OPEN_STATUS" -ne 0 ]; then
+               luks_unwind || true
+               umount "$CHANGES" 2>/dev/null || true
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted DynFileFS persistence could not be opened."
+               return
+            fi
+            CURRENT_BYTES=$(LC_ALL=C ls -ln "$CHANGES/virtual.dat" 2>/dev/null |
+               awk 'NR == 1 && $5 ~ /^[0-9]+$/ { print $5; found=1 } END { if (!found) exit 1 }') || {
+               luks_unwind || true
+               umount "$CHANGES" 2>/dev/null || true
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: cannot determine DynFileFS virtual capacity."
+               return
+            }
+            TARGET_BYTES=$((PERCHSIZE * 1048576))
+            if [ "$PERCHSIZE" -gt 0 ] && [ "$TARGET_BYTES" -gt "$CURRENT_BYTES" ]; then
+               if ! luks_close || ! luks_detach_loop || ! umount "$CHANGES"; then
+                  luks_unwind || true
+                  perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                     "Session #$PERCHDIR: encrypted DynFileFS could not be detached for growth."
+                  return
+               fi
+               MOUNT_OPTS="-f $CHANDIR/$PERCHFILE -m $CHANGES -p 4000 -s $PERCHSIZE"
+               OPEN_STATUS=1
+               for RETRY in 1 2 3 4 5; do
+                  if @mount.dynfilefs $MOUNT_OPTS; then
+                     OPEN_STATUS=0
+                     break
+                  fi
+                  sleep 1
+               done
+               [ "$OPEN_STATUS" -eq 0 ] && [ -e "$CHANGES/virtual.dat" ] &&
+                  luks_attach_loop "$CHANGES/virtual.dat" && luks_reopen "$LOOP_DEVICE" || {
+                  luks_unwind || true
+                  umount "$CHANGES" 2>/dev/null || true
+                  perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                     "Session #$PERCHDIR: encrypted DynFileFS could not be reopened after growth."
+                  return
+               }
+            fi
+            e2fsck -f -p "/dev/mapper/$CRYPT_MAPPER" >/dev/null 2>&1
+            if [ "$?" -gt 1 ] || ! resize2fs -f "/dev/mapper/$CRYPT_MAPPER" >/dev/null 2>&1; then
+               luks_unwind || true
+               umount "$CHANGES" 2>/dev/null || true
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted DynFileFS filesystem could not be prepared."
+               return
+            fi
+         fi
+         unset LUKS_PASSWORD
+          mount -o noatime,errors=remount-ro "/dev/mapper/$CRYPT_MAPPER" "$CHANGES" || {
+            luks_unwind || true
+            umount "$CHANGES" 2>/dev/null || true
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: encrypted DynFileFS persistence could not be mounted."
+            return
+         }
+         if ! update_session; then
+            umount "$CHANGES" 2>/dev/null || true
+            luks_close || true
+            luks_detach_loop || true
+            umount "$CHANGES" 2>/dev/null || true
+            if [ "$NEW_SESSION" = true ]; then
+               rm -f -- "$CHANDIR/$PERCHFILE" "$CHANDIR/$PERCHFILE".*
+               rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+            fi
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: metadata could not be updated; persistence was disabled for this boot."
+         fi
+         return
+      fi
+
       MOUNT_OPTS="-f $CHANDIR/$PERCHFILE -m $CHANGES -p 4000"
-      [ -z "$PERCHFILE_EXISTS" ] || [ -n "$PERCHSIZE" ] && MOUNT_OPTS="$MOUNT_OPTS -s $PERCHSIZE"
+      if [ -z "$PERCHFILE_EXISTS" ] || [ "$PERCHSIZE" -gt 0 ]; then
+         MOUNT_OPTS="$MOUNT_OPTS -s $PERCHSIZE"
+      fi
       @mount.dynfilefs $MOUNT_OPTS || {
          perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
             "Session #$PERCHDIR: DynFileFS backend did not start."
@@ -2872,11 +4285,292 @@ persistent_changes() {
       fi
    }
 
+   dynblk_mode() {
+      local VOLUME TARGET_DEVICE OPEN_STATUS GROWN="false"
+      : "${PERCHMODE:=dynblk}"
+      case "$PERCHMODE" in
+      vmdk) PERCHFILE="$PERCHDIR/volume.vmdk" ;;
+      *) PERCHFILE="$PERCHDIR/volume000.db" ;;
+      esac
+      if { [ "$PERCHMODE" = vmdk ] && [ -e "$CHANDIR/$PERCHDIR/volume000.db" ]; } ||
+         { [ "$PERCHMODE" = dynblk ] && [ -e "$CHANDIR/$PERCHDIR/volume.vmdk" ]; }; then
+         perch_state_fail_now "$PERCHMODE" "$PERCHDIR" "Session #$PERCHDIR metadata does not match its block image."
+         return
+      fi
+      if [ "$PERCHMODE" = vmdk ] && [ "$PERCHCOMP" != none ]; then
+         boot_warning_notify warning mode "VMDK does not support compression; using none."
+         PERCHCOMP=none
+      fi
+      VOLUME="$CHANDIR/$PERCHFILE"
+      DYNBLK_DEVICE="none"
+      [ -e "$VOLUME" ] && PERCHFILE_EXISTS="true"
+      calculate_perch_size
+      if [ -z "$PERCHFILE_EXISTS" ] && [ "$PERCHSIZE" -le 0 ]; then
+         [ "$NEW_SESSION" = true ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+         perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+            "Session #$PERCHDIR: no space is available for a DynBlk container; continuing in memory."
+         return
+      fi
+
+      if [ "$PERCHENCRYPT" = luks ]; then
+         if ! luks_layer_available; then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: encrypted DynBlk persistence is unavailable."
+            [ "$NEW_SESSION" = true ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+            return
+         fi
+         modprobe dm-crypt 2>/dev/null || true
+         if [ "$PERCHCOMP" != none ]; then
+            boot_warning_notify warning mode \
+               "Session #$PERCHDIR: DynBlk compression '$PERCHCOMP' is ignored below LUKS; using none."
+            PERCHCOMP=none
+         fi
+      fi
+
+      if [ -z "$PERCHFILE_EXISTS" ]; then
+         case "$PERCHCOMP" in
+         none | lz4 | lz4hc | lzo | lzo-rle | zstd | deflate | 842) ;;
+         *)
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: unsupported DynBlk compression '$PERCHCOMP'."
+            return
+            ;;
+         esac
+         if [ "$PERCHCOMP" != none ] && ! dynblk_codec_available "$PERCHCOMP"; then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: DynBlk compression '$PERCHCOMP' is unavailable in this initramfs."
+            return
+         fi
+         echo "* Creating new DynBlk persistent changes for session #$PERCHDIR"
+         if ! DYNBLK_DEVICE=$(dynblk create "$VOLUME" --size "${PERCHSIZE}MiB" \
+               --compression "$PERCHCOMP" --format "$PERCHMODE" --execute); then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: cannot create DynBlk device."
+            DYNBLK_DEVICE="none"
+            return
+         fi
+         if ! dynblk_device_ready "$DYNBLK_DEVICE"; then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: DynBlk returned an invalid block-device path."
+            DYNBLK_DEVICE="none"
+            return
+         fi
+         TARGET_DEVICE="$DYNBLK_DEVICE"
+         if [ "$PERCHENCRYPT" = luks ]; then
+            if ! luks_create_open "$DYNBLK_DEVICE"; then
+               dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+               DYNBLK_DEVICE="none"
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: cannot create encrypted DynBlk container."
+               return
+            fi
+            TARGET_DEVICE="/dev/mapper/$CRYPT_MAPPER"
+         fi
+         echo "- creating filesystem"
+         if ! mke2fs -t ext4 -F -E nodiscard "$TARGET_DEVICE" >/dev/null 2>&1; then
+            luks_close || true
+            dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+            DYNBLK_DEVICE="none"
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: cannot create filesystem on DynBlk device."
+            return
+         fi
+      else
+         echo "* Resuming DynBlk persistent changes for session #$PERCHDIR"
+         if ! DYNBLK_DEVICE=$(dynblk load "$VOLUME" --format "$PERCHMODE" --execute); then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: cannot load DynBlk device."
+            DYNBLK_DEVICE="none"
+            return
+         fi
+         if ! dynblk_device_ready "$DYNBLK_DEVICE"; then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: DynBlk returned an invalid block-device path."
+            DYNBLK_DEVICE="none"
+            return
+         fi
+         TARGET_DEVICE="$DYNBLK_DEVICE"
+         if [ "$PERCHENCRYPT" = luks ]; then
+            luks_open_existing "$DYNBLK_DEVICE"
+            OPEN_STATUS=$?
+            if [ "$OPEN_STATUS" -eq 2 ]; then
+               dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+               DYNBLK_DEVICE=none
+               fatal "Incorrect password for encrypted persistence session #$PERCHDIR"
+               return
+            elif [ "$OPEN_STATUS" -ne 0 ]; then
+               dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+               DYNBLK_DEVICE=none
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted DynBlk persistence could not be opened."
+               return
+            fi
+            TARGET_DEVICE="/dev/mapper/$CRYPT_MAPPER"
+         fi
+         if [ "$PERCHSIZE_SPECIFIED" = "true" ] && [ "$PERCHSIZE" -gt 0 ]; then
+            echo "- grow if needed"
+            if [ "$PERCHENCRYPT" = luks ]; then
+               if ! luks_close; then
+                  dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+                  DYNBLK_DEVICE=none
+                  perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                     "Session #$PERCHDIR: encrypted DynBlk mapper could not be closed for growth."
+                  return
+               fi
+            fi
+            if dynblk grow "$DYNBLK_DEVICE" "${PERCHSIZE}MiB" --execute; then
+               GROWN="true"
+            else
+               boot_warning_notify warning persistence \
+                  "Session #$PERCHDIR: requested DynBlk size could not be applied; using the stored capacity."
+            fi
+            if [ "$PERCHENCRYPT" = luks ]; then
+               if ! luks_reopen "$DYNBLK_DEVICE"; then
+                  dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+                  DYNBLK_DEVICE=none
+                  perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                     "Session #$PERCHDIR: encrypted DynBlk mapper could not be reopened after growth."
+                  return
+               fi
+               TARGET_DEVICE="/dev/mapper/$CRYPT_MAPPER"
+            fi
+         fi
+         if command -v e2fsck >/dev/null; then
+            echo "- checking filesystem for errors"
+            e2fsck -p "$TARGET_DEVICE" >/dev/null 2>&1
+            if [ "$?" -gt 1 ]; then
+               luks_close || true
+               dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+               DYNBLK_DEVICE="none"
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: filesystem check failed; DynBlk persistence was not mounted."
+               return
+            fi
+         fi
+         if [ "$GROWN" = "true" ] && ! resize2fs -f "$TARGET_DEVICE" >/dev/null 2>&1; then
+            boot_warning_notify warning persistence \
+               "Session #$PERCHDIR: DynBlk device grew, but its filesystem remains at the previous size."
+         fi
+      fi
+
+      : "${TARGET_DEVICE:=$DYNBLK_DEVICE}"
+      unset LUKS_PASSWORD
+      echo "- mounting persistent changes"
+       mount -o noatime,errors=remount-ro "$TARGET_DEVICE" "$CHANGES" || {
+         luks_close || true
+         dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+         DYNBLK_DEVICE="none"
+         perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+            "Session #$PERCHDIR: cannot mount DynBlk persistent changes."
+         return
+      }
+      if ! update_session; then
+         umount "$CHANGES" 2>/dev/null || true
+         luks_close || true
+         dynblk unload "$DYNBLK_DEVICE" --execute 2>/dev/null || true
+         DYNBLK_DEVICE="none"
+         perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+            "Session #$PERCHDIR: metadata could not be updated; persistence was disabled for this boot."
+         return
+      fi
+   }
+
    raw_mode() {
+      local SOURCE OPEN_STATUS CURRENT_BYTES TARGET_BYTES NEW_CONTAINER=false
       PERCHMODE="raw"
       PERCHFILE="$PERCHDIR/changes.img"
       [ -e "$CHANDIR/$PERCHFILE" ] && PERCHFILE_EXISTS="true"
+      [ -n "$PERCHFILE_EXISTS" ] || NEW_CONTAINER=true
+      FS_TYPE="$(device_bestfs "$DRIVE")"
       calculate_perch_size
+      if [ "$PERCHENCRYPT" = luks ]; then
+         if ! luks_layer_available || ! command -v losetup >/dev/null 2>&1; then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: encrypted Raw persistence is unavailable."
+            [ "$NEW_SESSION" = true ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+            return
+         fi
+         modprobe dm-crypt 2>/dev/null || true
+         if [ "$NEW_CONTAINER" = true ]; then
+            truncate -s "${PERCHSIZE}M" "$CHANDIR/$PERCHFILE" || {
+               rm -f "$CHANDIR/$PERCHFILE"
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: cannot allocate encrypted Raw container."
+               return
+            }
+         fi
+         luks_attach_loop "$CHANDIR/$PERCHFILE" || {
+            [ "$NEW_CONTAINER" = true ] && rm -f "$CHANDIR/$PERCHFILE"
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: cannot attach encrypted Raw container."
+            return
+         }
+         SOURCE="$LOOP_DEVICE"
+         if [ "$NEW_CONTAINER" = true ]; then
+            if ! luks_create_open "$SOURCE" ||
+               ! mke2fs -t ext4 -F "/dev/mapper/$CRYPT_MAPPER" >/dev/null 2>&1; then
+               luks_unwind || true
+               rm -f "$CHANDIR/$PERCHFILE"
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted Raw persistence could not be created."
+               return
+            fi
+         else
+            luks_open_existing "$SOURCE"
+            OPEN_STATUS=$?
+            if [ "$OPEN_STATUS" -eq 2 ]; then
+               luks_detach_loop || true
+               fatal "Incorrect password for encrypted persistence session #$PERCHDIR"
+               return
+            elif [ "$OPEN_STATUS" -ne 0 ]; then
+               luks_unwind || true
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted Raw persistence could not be opened."
+               return
+            fi
+            CURRENT_BYTES=$(LC_ALL=C ls -ln "$CHANDIR/$PERCHFILE" 2>/dev/null |
+               awk 'NR == 1 && $5 ~ /^[0-9]+$/ { print $5; found=1 } END { if (!found) exit 1 }') || {
+               luks_unwind || true
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: cannot determine encrypted Raw capacity."
+               return
+            }
+            TARGET_BYTES=$((PERCHSIZE * 1048576))
+            if [ "$PERCHSIZE" -gt 0 ] && [ "$TARGET_BYTES" -gt "$CURRENT_BYTES" ]; then
+               luks_close && luks_detach_loop &&
+                  truncate -s "${PERCHSIZE}M" "$CHANDIR/$PERCHFILE" &&
+                  luks_attach_loop "$CHANDIR/$PERCHFILE" && luks_reopen "$LOOP_DEVICE" || {
+                  luks_unwind || true
+                  perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                     "Session #$PERCHDIR: encrypted Raw container could not be grown."
+                  return
+               }
+            fi
+            e2fsck -f -p "/dev/mapper/$CRYPT_MAPPER" >/dev/null 2>&1
+            if [ "$?" -gt 1 ] || ! resize2fs -f "/dev/mapper/$CRYPT_MAPPER" >/dev/null 2>&1; then
+               luks_unwind || true
+               perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+                  "Session #$PERCHDIR: encrypted Raw filesystem could not be prepared."
+               return
+            fi
+         fi
+         unset LUKS_PASSWORD
+          mount -o noatime,errors=remount-ro "/dev/mapper/$CRYPT_MAPPER" "$CHANGES" || {
+            luks_unwind || true
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: encrypted Raw persistence could not be mounted."
+            return
+         }
+         if ! update_session; then
+            if luks_unwind && [ "$NEW_SESSION" = true ]; then
+               rm -f "$CHANDIR/$PERCHFILE"
+               rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+            fi
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR: metadata could not be updated; persistence was disabled for this boot."
+         fi
+         return
+      fi
       if ! handle_perch_file "$CHANDIR/$PERCHFILE"; then
          perch_activation_unwind "$CHANGES" || true
          perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
@@ -2894,206 +4588,16 @@ persistent_changes() {
       fi
    }
 
-   activate_luks_mode() {
-      local MAPPER PASSWORD CONFIRM ATTEMPT CURRENT_BYTES TARGET_BYTES TRACE_WAS_ENABLED NEW_CONTAINER="false" MAPPER_OPENED="false" CLEANUP_OK TTY_OPEN="false" LUKS_SECRET
-
-      luks_cleanup() {
-         if [ "$TTY_OPEN" = "true" ]; then
-            stty echo <&3 2>/dev/null || true
-            exec 3>&-
-            TTY_OPEN="false"
-         fi
-         unset PASSWORD CONFIRM
-         CLEANUP_OK="true"
-         umount "$CHANGES" 2>/dev/null || true
-         if [ "$MAPPER_OPENED" = "true" ] && ! cryptsetup close "$MAPPER" 2>/dev/null; then
-            CLEANUP_OK="false"
-         fi
-         if [ "$CLEANUP_OK" = "true" ]; then
-            rm -rf /run/initramfs/minios-crypt
-            [ "$NEW_CONTAINER" = "true" ] && rm -f "$CHANDIR/$PERCHFILE"
-            [ "$NEW_SESSION" = "true" ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
-         fi
-         [ -n "$TRACE_WAS_ENABLED" ] && set -x
-         return 1
-      }
-
-      read_luks_secret() {
-         local READ_STATUS
-         printf '%s' "$1" >&3 || return 1
-         stty -echo <&3 || return 1
-         IFS= read -r LUKS_SECRET <&3
-         READ_STATUS=$?
-         stty echo <&3 || return 1
-         printf '\n' >&3 || return 1
-         return "$READ_STATUS"
-      }
-
-      PERCHMODE="luks"
-      PERCHFILE="$PERCHDIR/changes.luks"
-      [ -e "$CHANDIR/$PERCHFILE" ] && PERCHFILE_EXISTS="true" || NEW_CONTAINER="true"
-       if { [ ! -f /etc/minios-initramfs-crypt ] && [ ! -f /run/initramfs/etc/minios-initramfs-crypt ]; } ||
-          ! command -v cryptsetup >/dev/null 2>&1; then
-         echo_red_star
-         echo "Encrypted persistence is unavailable in this initramfs"
-         [ "$NEW_SESSION" = "true" ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
-         return 1
-      fi
-      modprobe dm-crypt 2>/dev/null
-      FS_TYPE="$(device_bestfs "$DRIVE")"
-      calculate_perch_size
-      mkdir -p /run/initramfs/minios-crypt || {
-         [ "$NEW_SESSION" = "true" ] && rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
-         return 1
-      }
-      if [ -z "$PERCHFILE_EXISTS" ]; then
-         truncate -s "${PERCHSIZE}M" "$CHANDIR/$PERCHFILE" || {
-            luks_cleanup
-            return 1
-         }
-      fi
-      [ -f "$CHANDIR/$PERCHFILE" ] || {
-         luks_cleanup
-         return 1
-      }
-      MAPPER="minios-perch-$PERCHDIR"
-
-      # debug= enables xtrace; never let it expand a password into the log.
-      case "$-" in *x*)
-         TRACE_WAS_ENABLED=1
-         set +x
-         ;;
-      esac
-      exec 3<>/dev/tty1 || {
-         luks_cleanup
-         return 1
-      }
-      TTY_OPEN="true"
-
-      if [ -z "$PERCHFILE_EXISTS" ]; then
-         read_luks_secret "Create encryption password: " || {
-            luks_cleanup
-            return 1
-         }
-         PASSWORD="$LUKS_SECRET"
-         unset LUKS_SECRET
-         read_luks_secret "Confirm encryption password: " || {
-            luks_cleanup
-            return 1
-         }
-         CONFIRM="$LUKS_SECRET"
-         unset LUKS_SECRET
-         if [ -z "$PASSWORD" ] || [ "$PASSWORD" != "$CONFIRM" ]; then
-            echo "Encryption passwords did not match"
-            luks_cleanup
-            return 1
-         fi
-         printf '%s' "$PASSWORD" | cryptsetup luksFormat --type luks2 --batch-mode --key-file - "$CHANDIR/$PERCHFILE" || {
-            luks_cleanup
-            return 1
-         }
-         printf '%s' "$PASSWORD" | cryptsetup open --key-file - "$CHANDIR/$PERCHFILE" "$MAPPER" || {
-            luks_cleanup
-            return 1
-         }
-         MAPPER_OPENED="true"
-         unset PASSWORD CONFIRM
-      else
-         ATTEMPT=1
-         while [ "$ATTEMPT" -le 3 ]; do
-            read_luks_secret "Unlock encrypted persistent changes (attempt $ATTEMPT/3): " || {
-               luks_cleanup
-               return 1
-            }
-            PASSWORD="$LUKS_SECRET"
-            unset LUKS_SECRET
-            if printf '%s' "$PASSWORD" | cryptsetup open --key-file - "$CHANDIR/$PERCHFILE" "$MAPPER"; then
-               MAPPER_OPENED="true"
-               break
-            fi
-            unset PASSWORD
-            ATTEMPT=$((ATTEMPT + 1))
-         done
-      fi
-      [ -b "/dev/mapper/$MAPPER" ] || {
-         luks_cleanup
-         return 1
-      }
-      echo "$MAPPER" >/run/initramfs/minios-crypt/mapper || {
-         luks_cleanup
-         return 1
-      }
-      stty echo <&3 || {
-         luks_cleanup
-         return 1
-      }
-      exec 3>&-
-      TTY_OPEN="false"
-      if [ -z "$PERCHFILE_EXISTS" ]; then
-         [ -n "$TRACE_WAS_ENABLED" ] && set -x
-         mke2fs -t ext4 -F "/dev/mapper/$MAPPER" >/dev/null 2>&1 || {
-            luks_cleanup
-            return 1
-         }
-      else
-         # Authentication must succeed before an existing container is grown.
-           CURRENT_BYTES=$(LC_ALL=C ls -ln "$CHANDIR/$PERCHFILE" 2>/dev/null |
-              awk 'NR == 1 && $5 ~ /^[0-9]+$/ { print $5; found=1 }
-                   END { if (!found) exit 1 }') || {
-            luks_cleanup
-            return 1
-         }
-         TARGET_BYTES=$((PERCHSIZE * 1048576))
-         if [ "$PERCHSIZE" -gt 0 ] && [ "$TARGET_BYTES" -gt "$CURRENT_BYTES" ]; then
-            cryptsetup close "$MAPPER" || {
-               luks_cleanup
-               return 1
-            }
-            MAPPER_OPENED="false"
-            truncate -s "${PERCHSIZE}M" "$CHANDIR/$PERCHFILE" || {
-               luks_cleanup
-               return 1
-            }
-            printf '%s' "$PASSWORD" | cryptsetup open --key-file - \
-               "$CHANDIR/$PERCHFILE" "$MAPPER" || {
-               luks_cleanup
-               return 1
-            }
-            MAPPER_OPENED="true"
-         fi
-         unset PASSWORD
-         [ -n "$TRACE_WAS_ENABLED" ] && set -x
-         e2fsck -f -p "/dev/mapper/$MAPPER" >/dev/null 2>&1
-         # e2fsck status 1 means it corrected errors; statuses above 1 are failures.
-         [ "$?" -le 1 ] || {
-            luks_cleanup
-            return 1
-         }
-         resize2fs -f "/dev/mapper/$MAPPER" >/dev/null 2>&1 || {
-            luks_cleanup
-            return 1
-         }
-      fi
-      mount "/dev/mapper/$MAPPER" "$CHANGES" || {
-         luks_cleanup
-         return 1
-      }
-      update_session || {
-         luks_cleanup
-         return 1
-      }
-   }
-
-   luks_mode() {
-      activate_luks_mode && return 0
-
-      perch_state_fail_now luks "$PERCHDIR" \
-         "Session #$PERCHDIR: encrypted persistence could not be activated; continuing in memory." \
-         "No unencrypted persistence will be created."
-   }
-
    squashfs_mode() {
       local PREVIOUS_STATE
+      if [ "$NEW_SESSION" = true ]; then
+         if ! squashfs_metadata_create "$CHANDIR" "$PERCHDIR" "$(get_union_fs)"; then
+            rmdir "$CHANDIR/$PERCHDIR" 2>/dev/null || true
+            perch_state_fail_now squashfs "$PERCHDIR" \
+               "SquashFS session #$PERCHDIR could not create its metadata; continuing in memory."
+            return
+         fi
+      fi
       MINIOS_SQUASHFS_CONF=$(session_metadata_select "$CHANDIR") || return 1
       MINIOS_SQUASHFS_POLICY=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" \
          "$PERCHDIR" policy) || MINIOS_SQUASHFS_POLICY=manual
@@ -3121,12 +4625,30 @@ persistent_changes() {
          boot_warning_notify warning persistence \
             "SquashFS session #$PERCHDIR did not finish cleanly; restoring the last successfully saved snapshot."
       fi
-      if ! squashfs_generation_restore "$CHANGES"; then
+       if ! squashfs_generation_restore "$CHANGES"; then
          squashfs_upper_unwind "$CHANGES" || return
          perch_state_fail_now squashfs "$PERCHDIR" \
             "SquashFS session #$PERCHDIR could not be restored; continuing in memory."
-         return
-      fi
+          return
+       fi
+       if [ -n "$PERCHRESET" ]; then
+          if ! mountpoint -q "$CHANGES" ||
+             ! session_reset_prepare "$CHANGES" "$PERCHRESET" "$(get_union_fs)" ||
+             ! session_reset_finish "$CHANGES"; then
+             squashfs_upper_unwind "$CHANGES" || return
+             perch_state_fail_now squashfs "$PERCHDIR" "SquashFS session reset failed; continuing in memory."
+             return
+          fi
+          if ! squashfs_reset_pending "$MINIOS_SQUASHFS_CONF" "$PERCHDIR"; then
+             squashfs_upper_unwind "$CHANGES" || return
+             perch_state_fail_now squashfs "$PERCHDIR" "SquashFS reset metadata could not be recorded; continuing in memory."
+             return
+          fi
+          MINIOS_SQUASHFS_SYSTEM_UNION=$(squashfs_metadata_value "$MINIOS_SQUASHFS_CONF" "$PERCHDIR" union)
+          boot_warning_notify warning persistence \
+             "Session #$PERCHDIR was reset in RAM. Save the SquashFS session to retain the reset and data."
+          PERCHRESET=""
+       fi
       perch_state_prepare squashfs "$PERCHDIR" "$CHANDIR" \
          "$SQUASHFS_ACTIVE_GENERATION" "$CHANGES" "$MINIOS_SQUASHFS_CONF"
       touch "$CHANDIR/$PERCHDIR" 2>/dev/null || true
@@ -3135,19 +4657,7 @@ persistent_changes() {
    # Setup the directory anyway, it will be used in all cases
    mkdir -p "$CHANGES"
 
-   # Ventoy keeps its persistence image as a .dat named by its own
-   # configuration. Hunting for it only makes sense when this boot wants
-   # persistence, or when a menu entry asked us to format it.
-   VENTOYDAT=""
-   if persistence_requested || perch_format_requested; then
-      VENTOYDAT=$(perch_ventoy_dat_image) || VENTOYDAT=""
-   fi
-
-   # A pre-created ext4 image file is the simplest persistence to set up and
-   # survives a USB stick being wiped of partitions. Honour it before any
-   # session logic so a hand-made image always wins.
    if user_image_changes "$CHANGES" \
-      ${VENTOYDAT:+"$VENTOYDAT"} \
       "$DATA/minios.dat" \
       "$DATAMNT/minios.dat" \
       "$DATAMNT/storage/minios.dat" \
@@ -3161,14 +4671,18 @@ persistent_changes() {
       return
    fi
 
-   if [ "$PERCHDIR" = "resume" ] || [ "$PERCHDIR" = "new" ] || [ "$PERCHDIR" = "ask" ]; then
+   if [ "$PERCHDIR" = "resume" ] || [ "$PERCHDIR" = "new" ] || [ "$PERCHDIR" = "setup" ] || [ "$PERCHDIR" = "ask" ]; then
       ACTION="$PERCHDIR"
    else
       ACTION="resume"
    fi
 
    PERCHDIR=$(ask_disk "$PERCHDIR" perchdir)
-   PERCHDIR=$(manage_perch_partition "$DRIVE" "$PERCHDIR")
+   if [ -f "${MINIOS_PERCH_STORE_FILE:-/run/perch_store}" ]; then
+      PERCHDIR=$(cat "${MINIOS_PERCH_STORE_FILE:-/run/perch_store}")
+   else
+      PERCHDIR=$(manage_perch_partition "$DRIVE" "$PERCHDIR")
+   fi
 
    # Check if changes directory exists and is writable. Resume is best-effort:
    # when no writable persistence store is available, continue in memory.
@@ -3183,7 +4697,7 @@ persistent_changes() {
       return
    fi
 
-   if ! PERCHSESSION=$(restore_perch_session "$DRIVE" "$CHANDIR" "$PERCHDIR" "$ACTION" "$PERCHMODE" "$AUTO_RESUME"); then
+   if ! PERCHSESSION=$(restore_perch_session "$DRIVE" "$CHANDIR" "$PERCHDIR" "$ACTION" "$PERCHMODE" "$AUTO_RESUME" "$PERCHENCRYPT" "$PERCHCOMP" "$PERCHSELECT"); then
       boot_warning_notify warning persistence \
          "Persistent changes could not select a usable session; continuing in memory."
       perch_state_publish failed "${PERCHMODE:-unknown}" "${PERCHDIR:-unknown}"
@@ -3194,10 +4708,137 @@ persistent_changes() {
    PERCHDIR=$1
    : "${PERCHMODE:=$2}"
    NEW_SESSION=$3
+   PERCHENCRYPT=${4:-none}
+   PERCHCOMP=${5:-none}
+   PERCHRESET=${6:-}
+   if [ -n "$PERCHRESET" ] && [ "$PERCHTORAM" != off ] && [ "$PERCHMODE" = native ]; then
+      # The native perchtoram path creates an empty container rather than
+      # copying the selected native upper. A reset must not silently lose data.
+      boot_warning_notify warning persistence \
+         "Resetting a native session requires its stored data; perchtoram is disabled for this boot."
+      PERCHTORAM=off
+   fi
+
+   # A dynblk session can be selected implicitly by resume even when the current
+   # initramfs has no dynblk support. Never reinterpret that directory as native:
+   # automatic resume creates a new standard session and preserves the old one.
+   if ! block_session_available "$PERCHMODE"; then
+      if [ "$AUTO_RESUME" = "true" ]; then
+         if secure_boot_enabled && { [ "$PERCHMODE" = dynblk ] || [ "$PERCHMODE" = vmdk ]; }; then
+            boot_warning_notify warning mode \
+               "Session #$PERCHDIR requires $PERCHMODE, which is unavailable while Secure Boot is enabled; creating a new standard persistence session."
+         else
+            boot_warning_notify warning mode \
+               "Session #$PERCHDIR requires DynBlk, which is unavailable; creating a new standard persistence session."
+         fi
+         if ! PERCHSESSION=$(restore_perch_session "$DRIVE" "$CHANDIR" new new native false none none); then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "DynBlk is unavailable and a standard replacement session could not be created."
+            return
+         fi
+         set -- $PERCHSESSION
+         PERCHDIR=$1
+         PERCHMODE=$2
+         NEW_SESSION=$3
+         PERCHENCRYPT=${4:-none}
+         PERCHCOMP=${5:-none}
+      else
+         if secure_boot_enabled && { [ "$PERCHMODE" = dynblk ] || [ "$PERCHMODE" = vmdk ]; }; then
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR requires $PERCHMODE, which is unavailable while Secure Boot is enabled."
+         else
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" \
+               "Session #$PERCHDIR requires DynBlk, which is unavailable in this initramfs."
+         fi
+         return
+      fi
+   fi
 
    # Device-qualified stores are mounted by session selection, so measure free
    # space only now rather than accidentally checking the read-only ISO.
    perch_space_warn "$CHANDIR" || true
+
+   if [ "$PERCHTORAM" != off ]; then
+      PERCHRAM="$(dirname "$CHANGES")/perch-ram"
+      PERCHSOURCE="$(dirname "$CHANGES")/perch-source"
+      PERCHDEVICE="$(mounted_device "$CHANDIR")"
+      PERCHMEDIA=$(awk '/linear/ {print $4; exit}' "${MINIOS_VENTOY_DIR:-/ventoy}/ventoy_dm_table" 2>/dev/null)
+      PERCHREL=$(cat "${MINIOS_PERCH_STORE_FILE:-/run/perch_store}" 2>/dev/null)
+      case "$PERCHREL" in
+      /dev/disk/by-label/*) PERCHREL=$(printf '%s\n' "$PERCHREL" | cut -d / -f 6-) ;;
+      /dev/mapper/*) PERCHREL=$(printf '%s\n' "$PERCHREL" | cut -d / -f 5-) ;;
+      /dev/*) PERCHREL=$(printf '%s\n' "$PERCHREL" | cut -d / -f 4-) ;;
+      *) PERCHREL="$LIVEKITNAME/changes" ;;
+      esac
+      PERCHNEXT=$(ls -1 "$CHANDIR" | grep -E '^[0-9]+$' | sort -n | tail -n 1)
+      PERCHNEXT=$((${PERCHNEXT:-0} + 1))
+      if copy_perch_to_ram "$CHANDIR" "$PERCHRAM" "$PERCHDIR" "$PERCHTORAM" "$PERCHMODE"; then
+         mkdir -p "$MINIOS_PERSISTENCE_RUNDIR"
+         # Keep origin data outside the mutable RAM session metadata.
+         (
+             umask 077
+            if [ -f "$CHANDIR/session.conf" ]; then
+               cp "$CHANDIR/session.conf" "$MINIOS_PERSISTENCE_RUNDIR/origin-session.conf" || exit 1
+            fi
+            if [ "$PERCHMODE" != native ] && [ "$NEW_SESSION" != true ]; then
+               (
+                  cd "$PERCHRAM/$PERCHDIR" || exit 1
+                  find . -type f | while IFS= read -r FILE; do
+                     sha256sum "$FILE" || exit 1
+                  done
+               ) >"$MINIOS_PERSISTENCE_RUNDIR/origin-files.sha256" || exit 1
+            fi
+            {
+               echo "mode=$PERCHTORAM"
+               echo "session=$PERCHDIR"
+               echo "new_session=$NEW_SESSION"
+               echo "backend=$PERCHMODE"
+               echo "device=$PERCHDEVICE"
+               echo "uuid=$(blkid -s UUID -o value "$PERCHDEVICE" 2>/dev/null)"
+               echo "partuuid=$(blkid -s PARTUUID -o value "$PERCHDEVICE" 2>/dev/null)"
+               [ -z "$PERCHMEDIA" ] || echo "media_uuid=$(blkid -s UUID -o value "$PERCHMEDIA" 2>/dev/null)"
+               echo "relative=$PERCHREL"
+               echo "store=$(cat "${MINIOS_PERCH_STORE_FILE:-/run/perch_store}" 2>/dev/null)"
+            } >"$MINIOS_PERSISTENCE_RUNDIR/ram-origin"
+         ) || {
+            perch_state_fail_now "$PERCHMODE" "$PERCHDIR" "Cannot record the RAM session origin."
+            return
+         }
+         # Retain the source until the new alias is mounted successfully.
+         mkdir -p "$PERCHSOURCE" || return 1
+         mount --bind "$CHANDIR" "$PERCHSOURCE" || return 1
+         if mountpoint -q "$CHANDIR"; then
+            umount "$CHANDIR" || return 1
+         fi
+         if mount --bind "$PERCHRAM" "$CHANDIR"; then
+            PERCHSTAGED=true
+            [ "$NEW_SESSION" != true ] || rmdir "$PERCHSOURCE/$PERCHDIR" 2>/dev/null || true
+            if [ "$PERCHMODE" = native ]; then
+               boot_warning_notify warning persistence \
+                  "Native session #$PERCHDIR cannot be copied to RAM; creating a new container session."
+               PERCHDIR="$PERCHNEXT"
+               mkdir "$CHANDIR/$PERCHDIR" || return 1
+               PERCHMODE=dynfilefs
+               dynblk_available && PERCHMODE=dynblk
+               PERCHENCRYPT=none
+               PERCHCOMP=none
+               NEW_SESSION=true
+            fi
+            boot_warning_notify warning persistence \
+               "Session #$PERCHDIR is running in RAM. Unsaved changes will be lost at shutdown."
+         else
+            mount --bind "$PERCHSOURCE" "$CHANDIR" || return 1
+         fi
+         umount "$PERCHSOURCE" || return 1
+         rmdir "$PERCHSOURCE"
+      fi
+      if [ "$PERCHSTAGED" != true ]; then
+         remove_perch_ram "$PERCHRAM" || return 1
+         rm -f "$MINIOS_PERSISTENCE_RUNDIR/ram-origin" "$MINIOS_PERSISTENCE_RUNDIR/origin-session.conf" "$MINIOS_PERSISTENCE_RUNDIR/origin-files.sha256"
+         boot_warning_notify warning persistence \
+            "Cannot copy session #$PERCHDIR to RAM; continuing with the session on storage."
+      fi
+   fi
 
    if [ -z "$PERCHMODE" ]; then
       native_mode
@@ -3205,8 +4846,8 @@ persistent_changes() {
       case "$PERCHMODE" in
       "native") native_mode ;;
       "dynfilefs") dynfilefs_mode ;;
+      dynblk | vmdk) dynblk_mode ;;
       "raw") raw_mode ;;
-      "luks") luks_mode ;;
       "squashfs") squashfs_mode ;;
       *)
          boot_warning_notify warning mode \
@@ -3217,6 +4858,11 @@ persistent_changes() {
    fi
 
    rmdir "$CHANGES/lost+found" 2>/dev/null
+   if [ "$PERCHSTAGED" = true ] && [ -n "$(toram_mode)" ]; then
+      if umount "${MINIOS_PERCH_ROOT:-/memory/perch}" 2>/dev/null; then
+         ventoy_release_mappings
+      fi
+   fi
 }
 
 # Copy content of rootcopy directory to union
@@ -3255,7 +4901,7 @@ user_preinit() {
 # successfully detached from its boot media. This is intentionally best-effort:
 # an in-use mapping must stay in place rather than making boot fail.
 ventoy_release_mappings() {
-   local VDIR DM RAWMAP
+   local VDIR DM RAWMAP RAWFILE
    VDIR="${MINIOS_VENTOY_DIR:-/ventoy}"
 
    [ -f "$VDIR/ventoy_dm_table" ] || return 0
@@ -3268,8 +4914,10 @@ ventoy_release_mappings() {
    [ -n "$DM" ] || return 0
 
    RAWMAP=""
-   if [ -f "$VDIR/ventoy_iso_part_dm_cmd" ]; then
-      RAWMAP=$(awk '$2 == "create" {print $3; exit}' "$VDIR/ventoy_iso_part_dm_cmd" 2>/dev/null)
+   RAWFILE="$VDIR/ventoy_iso_part_dm_cmd"
+   [ -f "$RAWFILE" ] || RAWFILE="$VDIR/ventoy_iso_part_dm_cmd_bk"
+   if [ -f "$RAWFILE" ]; then
+      RAWMAP=$(awk '$2 == "create" {print $3; exit}' "$RAWFILE" 2>/dev/null)
       case "$RAWMAP" in
       '' | *[!A-Za-z0-9_.+-]*) RAWMAP="" ;;
       esac
@@ -3284,22 +4932,35 @@ ventoy_release_mappings() {
    "$DM" remove ventoy >/dev/null 2>&1 || true
 }
 
+# Copy the system tree; persistence has its own copying stage.
+# $1 = source data directory  $2 = destination
+#
+copy_data() {
+   local FILE
+   for FILE in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      [ -e "$FILE" ] || [ -L "$FILE" ] || continue
+      [ "${FILE##*/}" != changes ] || continue
+      cp -a "$FILE" "$2/" || return 1
+   done
+}
+
 # Copy data to RAM if requested
 # $1 = live data directory
 # $2 = changes directory
 #
 copy_to_ram() {
    debug_log "copy_to_ram" "$*"
-   local MDIR MDEV RAM DATA CHANGES LOAD NOLOAD FILE DIR TORAM_PATH DETACHED
+   local MDIR MDEV BACKING OUTER RAM DATA CHANGES LOAD NOLOAD FILE DIR TORAM_PATH DETACHED PERCHDATA
    DATA="$1"
    CHANGES="$2"
 
    RAM="$(dirname "$CHANGES")"/toram
    CMDLINE=$(cat "$MINIOS_CMDLINE_FILE")
+   PERCHDATA=$(external_bundle_tree "$DATA") || PERCHDATA=""
 
    # Function to copy filtered MiniOS data to RAM
    copy_filtered_bundles() {
-      local FILE
+      local FILE SOURCE
       cp -a "$DATA/config.conf" "$RAM/config.conf" || {
          echo_red_star
          echo "Failed to copy config.conf to RAM" >&2 >/dev/tty1
@@ -3311,13 +4972,11 @@ copy_to_ram() {
             echo "Failed to copy authorized_keys to RAM" >&2 >/dev/tty1
          }
       fi
-      (
-         ls -1 "$DATA" | sort -n
-         cd "$DATA"
-         find modules/ 2>/dev/null | sortmod
-      ) | grep '[.]'$BEXT'$' | filter | while read FILE; do
+      find_bundles "$DATA" "$PERCHDATA" | while IFS= read -r FILE; do
+         SOURCE="$DATA/$FILE"
+         [ -z "$PERCHDATA" ] || [ ! -f "$PERCHDATA/$FILE" ] || SOURCE="$PERCHDATA/$FILE"
          mkdir -p "$RAM/$(dirname "$FILE")"
-         cp -a "$DATA/$FILE" "$RAM/$FILE" || {
+         cp -a "$SOURCE" "$RAM/$FILE" || {
             echo_red_star
             echo "Failed to copy $FILE to RAM" >&2 >/dev/tty1
             exit 1
@@ -3325,35 +4984,28 @@ copy_to_ram() {
       done
    }
 
-   case "$CMDLINE" in
-   *toram=trim*)
+   case "$(toram_mode)" in
+   trim)
       mkdir -p "$RAM"
       echo "* Copying filtered MiniOS data to RAM..." >&2 >/dev/tty1
-      copy_filtered_bundles
-      if cmdline_requests_persistence; then
-         echo "* Copying changes to RAM..." >&2 >/dev/tty1
-         cp -a "$DATA/changes" "$RAM/changes" || {
-            echo_red_star
-            echo "Failed to copy data to RAM" >&2 >/dev/tty1
-            exit 1
-         }
+      copy_filtered_bundles || return 1
+      # The installer also needs the boot manifest and the files it verifies.
+      if [ -f "$DATA/boot/efi-manifest.json" ]; then
+         cp -a "$DATA/boot" "$RAM/" || return 1
       fi
+      mkdir -p "$RAM/changes"
       ;;
-   *toram* | *toram=full*)
+   full)
       mkdir -p "$RAM"
       echo "* Copying all MiniOS data to RAM..." >&2 >/dev/tty1
-      if cmdline_requests_persistence; then
-         cp -a "$DATA"/* "$RAM" || {
+      copy_data "$DATA" "$RAM" || {
             echo_red_star
             echo "Failed to copy data to RAM" >&2 >/dev/tty1
             exit 1
          }
-      else
-         find "$DATA" -mindepth 1 -maxdepth 1 ! -name changes -exec cp -a {} "$RAM" \; || {
-            echo_red_star
-            echo "Failed to copy data to RAM" >&2 >/dev/tty1
-            exit 1
-         }
+      mkdir -p "$RAM/changes"
+      if [ -d "$PERCHDATA" ]; then
+         copy_data "$PERCHDATA" "$RAM" || return 1
       fi
       ;;
    *)
@@ -3362,10 +5014,23 @@ copy_to_ram() {
       ;;
    esac
 
+   if ! persistence_requested && [ -f "${MINIOS_PERCH_ROOT_FILE:-/run/perch_root}" ]; then
+      umount "$(cat "${MINIOS_PERCH_ROOT_FILE:-/run/perch_root}")" 2>/dev/null || true
+   fi
+
    # Get mounted directory and device for $DATA
    MDIR="$(mounted_dir "$DATA")"
    MDEV="$(mounted_device "$DATA")"
-   MDEV="$(losetup "$MDEV" 2>/dev/null | cut -d " " -f 3)"
+   OUTER=""
+   case "$MDEV" in
+   /dev/loop*)
+      BACKING=$(cat "$MINIOS_SYS_CLASS_BLOCK/${MDEV##*/}/loop/backing_file" 2>/dev/null)
+      if [ -f "$BACKING" ] && [ "$MDIR" = "$(dirname "$CHANGES")/iso" ]; then
+         OUTER="$(mounted_dir "$BACKING")"
+         [ "$OUTER" = "$(dirname "$CHANGES")/data" ] || OUTER=""
+      fi
+      ;;
+   esac
 
    # Attempt to unmount and move RAM directory
    TORAM_PATH="$RAM"
@@ -3376,14 +5041,13 @@ copy_to_ram() {
    fi
 
    # If an ISO was mounted, try to unmount its filesystem
-   if [ "$MDEV" ]; then
-      MDEV="$(mounted_device "$MDEV")"
-      umount "$MDEV" 2>/dev/null
+   if [ "$DETACHED" = true ] && [ -n "$OUTER" ]; then
+      umount "$OUTER" 2>/dev/null
    fi
 
    # Ventoy keeps its ISO and raw-partition device-mapper mappings after the
    # filesystem is detached. They are no longer needed for a RAM-only boot.
-   if [ "$DETACHED" = true ] && ! cmdline_requests_persistence; then
+   if [ "$DETACHED" = true ] && ! persistence_requested; then
       ventoy_release_mappings
    fi
 
@@ -3503,35 +5167,21 @@ setup_running_kernel() {
 #
 mount_bundles() {
    debug_log "mount_bundles"
-   local PERCH_ROOT
+   local PERCHDATA SOURCE
+   PERCHDATA=""
+   if [ -z "$(toram_mode)" ]; then
+      PERCHDATA=$(external_bundle_tree "$1") || PERCHDATA=""
+   fi
    echo_white_star
    echo "Mounting bundles"
-   (
-      ls -1 "$1" | sort -n
-      cd "$1"
-      find modules/ 2>/dev/null | sortmod
-   ) | grep '[.]'$BEXT'$' | filter | while read BUNDLE; do
+   find_bundles "$1" "$PERCHDATA" | while IFS= read -r BUNDLE; do
       echo "* $BUNDLE"
       BUN="$(basename "$BUNDLE")"
       mkdir -p "$2/$BUN"
-      mount -o loop,ro -t squashfs "$1/$BUNDLE" "$2/$BUN"
+      SOURCE="$1/$BUNDLE"
+      [ -z "$PERCHDATA" ] || [ ! -f "$PERCHDATA/$BUNDLE" ] || SOURCE="$PERCHDATA/$BUNDLE"
+      mount -o loop,ro -t squashfs "$SOURCE" "$2/$BUN" || exit 1
    done
-
-   # Also mount modules from writable partition (/minios/modules)
-   # This allows users to add modules even when booting from read-only media (ISO)
-   if [ -f /run/perch_root ]; then
-      PERCH_ROOT=$(cat /run/perch_root)
-      if [ -d "$PERCH_ROOT/$LIVEKITNAME/modules" ]; then
-         echo_white_star
-         echo "Mounting bundles from writable partition"
-         find "$PERCH_ROOT/$LIVEKITNAME/modules" 2>/dev/null | sortmod | grep '[.]'$BEXT'$' | filter | while read BUNDLE; do
-            echo "* $BUNDLE"
-            BUN="$(basename "$BUNDLE")"
-            mkdir -p "$2/$BUN"
-            mount -o loop,ro -t squashfs "$BUNDLE" "$2/$BUN"
-         done
-      fi
-   fi
 }
 
 # Add mounted bundles to aufs union
@@ -3621,7 +5271,7 @@ fstab_create() {
 #
 minios_boot() {
    debug_log "minios_boot" "$*"
-   local WRITABLE SRC DST
+   local WRITABLE SRC DST LOG_ROOT LOG_NAME
 
    # Copy the boot binary to the target mount directory.
    cp /bin/minios-boot "$2/" || {
@@ -3669,6 +5319,37 @@ minios_boot() {
       echo "Failed to mount tmpfs" >&2 >/dev/tty1
       return 1
    }
+
+   # /run is temporarily replaced for the chroot. Publish the validated boot
+   # authority there as well; the installed runtime copy is staged later.
+   if [ -f "$MINIOS_PERSISTENCE_RUNDIR/boot-state" ]; then
+      mkdir -p "$2/run/initramfs/minios-persistence" &&
+         cp -a "$MINIOS_PERSISTENCE_RUNDIR/boot-state" \
+            "$2/run/initramfs/minios-persistence/boot-state" ||
+         echo "Cannot pass persistence state to minios-boot" >&2
+      if [ -f "$MINIOS_PERSISTENCE_RUNDIR/ram-origin" ]; then
+         cp -a "$MINIOS_PERSISTENCE_RUNDIR/ram-origin" "$2/run/initramfs/minios-persistence/ram-origin" || return 1
+      fi
+   fi
+
+    # A SquashFS upper is RAM-backed even with healthy persistence. Keep the
+    # two boot diagnostics outside the snapshot so a manual save policy or a
+    # failed shutdown save cannot discard the evidence of a boot failure.
+    if [ -n "${MINIOS_SQUASHFS_SESSION_DIR:-}" ] &&
+       [ -f "$MINIOS_PERSISTENCE_RUNDIR/boot-state" ] &&
+       grep -qx 'boot_level=ok' "$MINIOS_PERSISTENCE_RUNDIR/boot-state" &&
+       grep -qx 'durable=1' "$MINIOS_PERSISTENCE_RUNDIR/boot-state" &&
+       grep -qx 'mode=squashfs' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"; then
+       LOG_ROOT="$MINIOS_SQUASHFS_SESSION_DIR/boot-logs"
+       for LOG_NAME in minios live; do
+          mkdir -p "$LOG_ROOT/$LOG_NAME" "$2/var/log/$LOG_NAME" || {
+             echo "Cannot create persistent $LOG_NAME boot log directory" >&2
+             continue
+          }
+          mount --bind "$LOG_ROOT/$LOG_NAME" "$2/var/log/$LOG_NAME" ||
+             echo "Cannot persist $LOG_NAME boot logs for this SquashFS session" >&2
+       done
+    fi
 
    # Check if the data directory is writable.
    if touch "$1/.empty" 2>/dev/null && rm -f "$1/.empty" 2>/dev/null; then
@@ -4006,7 +5687,10 @@ prepare_shutdown_dracut() {
 # Creates a self-contained /run/initramfs with everything needed for shutdown and recreation
 #
 prepare_initramfs_dracut() {
-   local UNION="$1"
+   local UNION="$1" MOVE_RUNTIME=
+   if grep -qx 'VERSION_CODENAME=resolute' "$UNION/usr/lib/os-release"; then
+      MOVE_RUNTIME=yes
+   fi
 
    cd "$UNION"
 
@@ -4027,7 +5711,14 @@ prepare_initramfs_dracut() {
    if [ ! -e sbin/fsck.aufs ]; then ln -s /bin/true sbin/fsck.aufs 2>/dev/null || true; fi
 
    # Mount tmpfs for /run and /tmp in the new root
-   mount -t tmpfs tmpfs run 2>/dev/null || true
+   # Resolute dracut moves its noexec /run over the new root's /run.
+   # Give the shutdown tree its own executable mount, including all submounts.
+   if [ "$MOVE_RUNTIME" ]; then
+      mkdir -p run/initramfs && mount -t tmpfs -o mode=0755 tmpfs run/initramfs ||
+         fatal "Cannot mount MiniOS shutdown tree"
+   else
+      mount -t tmpfs tmpfs run 2>/dev/null || true
+   fi
    mount -t tmpfs tmpfs tmp 2>/dev/null || true
 
    # Preserve initramfs for shutdown
@@ -4039,6 +5730,7 @@ prepare_initramfs_dracut() {
       echo "Persistence runtime state could not be preserved; session saving will be unavailable." >&2
    }
 
+   cp -p /minios-data-path run/initramfs/minios-data-path || fatal "Cannot publish MiniOS data path"
    # Copy /dracut-mos if exists
    [ -d /dracut-mos ] && cp -a /dracut-mos run/initramfs/ 2>/dev/null || true
 
@@ -4093,5 +5785,15 @@ prepare_initramfs_dracut() {
 
    # Preserve /memory by moving it into the new root's /run/initramfs
    mkdir -p run/initramfs/memory
-   mount --move "$MEMORY" run/initramfs/memory 2>/dev/null || mount --bind "$MEMORY" run/initramfs/memory
+   mount --move "$MEMORY" run/initramfs/memory 2>/dev/null ||
+      { [ -z "$MOVE_RUNTIME" ] && mount --rbind "$MEMORY" run/initramfs/memory; } ||
+      fatal "Cannot preserve MiniOS memory mounts"
+   [ -d ".$(cat /minios-data-path)" ] || fatal "Cannot access published MiniOS data path"
+
+   if [ "$MOVE_RUNTIME" ]; then
+      # Finish the last writer to the union path before handing it to dracut.
+      boot_console_mirror_stop "$UNION"
+      mkdir -p /run/initramfs && mount --move "$UNION/run/initramfs" /run/initramfs ||
+         fatal "Cannot hand off MiniOS runtime mounts to dracut"
+   fi
 }

@@ -54,6 +54,8 @@ targets:
   - name: flux-tools
     format: gettext
     root: submodules/flux-tools
+    from:
+      - bin
     template: po/messages.pot
     to: po/{lang}.po
 
@@ -73,6 +75,13 @@ targets:
     template: po/messages.pot
     to: po/{lang}.po
 
+  - name: minios-installer-manpages
+    format: po4a
+    root: submodules/minios-installer/manpages
+    from:
+      - po4a.cfg
+    languages: [de, es, fr, id, it, pt, pt_BR, ru]
+
   # --- submodule: minios-configurator ---
 
   - name: minios-configurator
@@ -80,6 +89,13 @@ targets:
     root: submodules/minios-configurator
     template: po/messages.pot
     to: po/{lang}.po
+
+  - name: minios-configurator-manpages
+    format: po4a
+    root: submodules/minios-configurator/manpages
+    from:
+      - po4a.cfg
+    languages: [de, es, fr, id, it, pt, pt_BR, ru]
 
   # --- submodule: minios-kernel-manager ---
 
@@ -89,6 +105,13 @@ targets:
     template: po/messages.pot
     to: po/{lang}.po
 
+  - name: minios-kernel-manager-manpages
+    format: po4a
+    root: submodules/minios-kernel-manager/manpages
+    from:
+      - po4a.cfg
+    languages: [de, es, fr, id, it, pt, pt_BR, ru]
+
   # --- submodule: minios-session-manager ---
 
   - name: minios-session-manager
@@ -96,6 +119,17 @@ targets:
     root: submodules/minios-session-manager
     template: po/messages.pot
     to: po/{lang}.po
+
+  - name: minios-session-manager-manpages
+    format: po4a
+    root: submodules/minios-session-manager/manpages
+    from:
+      - po4a.cfg
+    languages: [de, es, fr, id, it, pt, pt_BR, ru]
+    prompt: |
+      Translate MiniOS man pages while preserving all groff markup, command names, options, paths, placeholders, and technical identifiers exactly.
+      Use ordinary ASCII spaces only. Never insert non-breaking spaces or escaped representations of non-breaking spaces.
+      Preserve every backslash escape byte-for-byte with exactly the same number of backslashes.
 
   # --- submodule: minios-module-manager ---
 
@@ -130,7 +164,7 @@ targets:
   - name: minios-help-desktop
     format: desktop
     root: submodules/minios-help
-    to: share/applications/dev.minios.Help.desktop
+    to: share/applications/minios-help.desktop
     languages: [de, es, fr, id, it, pt, pt_BR, ru]
 
   # --- submodule: minios-image-builder ---
@@ -238,6 +272,13 @@ targets:
     to: html/i18n/{lang}.json
     languages: [de, es, fr, id, it, pt, pt-BR, ru]
 
+  - name: minios-welcome-manpages
+    format: po4a
+    root: submodules/minios-welcome/manpages
+    from:
+      - po4a.cfg
+    languages: [de, es, fr, id, it, pt, pt_BR, ru]
+
   # --- submodule: website (i18next) ---
 
   - name: minios-linux.github.io
@@ -302,3 +343,95 @@ targets:
       records: "$"
       key: id
       fields: [name, description, longDescription]
+
+  # --- Xfce components: stable translation identities ---
+
+  - name: xfce4-minios-tasklist-plugin
+    format: gettext
+    root: submodules/xfce4-tasklist-minios-plugin
+    from:
+      - po/strings.c
+    template: po/messages.pot
+    to: po/{lang}.po
+
+  - name: xfce4-minios-showdesktop-plugin
+    format: gettext
+    root: submodules/xfce4-showdesktop-minios-plugin
+    from:
+      - po/strings.c
+    template: po/messages.pot
+    to: po/{lang}.po
+
+  - name: xfwm4-gl
+    format: gettext
+    root: submodules/xfwm4-gl
+    from:
+      - helper-dialog/helper-dialog.c
+      - settings-dialogs/tweaks-settings.c
+      - settings-dialogs/workspace-settings.c
+      - settings-dialogs/xfce-wm-settings.desktop.in
+      - settings-dialogs/xfce-wmtweaks-settings.desktop.in
+      - settings-dialogs/xfce-workspaces-settings.desktop.in
+      - settings-dialogs/xfwm4-dialog.glade
+      - settings-dialogs/xfwm4-settings.c
+      - settings-dialogs/xfwm4-tweaks-dialog.glade
+      - settings-dialogs/xfwm4-workspace-dialog.glade
+      - src/client.c
+      - src/compositor.c
+      - src/cycle.c
+      - src/display.c
+      - src/event_filter.c
+      - src/events.c
+      - src/focus.c
+      - src/frame.c
+      - src/hints.c
+      - src/icons.c
+      - src/keyboard.c
+      - src/main.c
+      - src/menu.c
+      - src/misc.c
+      - src/moveresize.c
+      - src/mypixmap.c
+      - src/mywindow.c
+      - src/netwm.c
+      - src/parserc.c
+      - src/placement.c
+      - src/poswin.c
+      - src/screen.c
+      - src/session.c
+      - src/settings.c
+      - src/spinning_cursor.c
+      - src/stacking.c
+      - src/startup_notification.c
+      - src/tabwin.c
+      - src/terminate.c
+      - src/transients.c
+      - src/ui_style.c
+      - src/wireframe.c
+      - src/workspaces.c
+      - src/xsync.c
+    template: po/xfwm4.pot
+    to: po/{lang}.po
+
+  - name: xfdesktop-minios
+    format: gettext
+    root: submodules/xfdesktop-minios
+    from:
+      - common
+      - settings
+      - src
+    template: po/xfdesktop.pot
+    to: po/{lang}.po
+
+  - name: xfce4-settings-minios
+    format: gettext
+    root: submodules/xfce4-settings-minios
+    keywords: [_, N_, 'C_:1c,2', 'ngettext:1,2', 'pgettext:1c,2', 'npgettext:1c,2,3', gettext, eval_gettext]
+    from:
+      - common
+      - dialogs
+      - xfce4-settings-editor
+      - xfce4-settings-manager
+      - xfsettingsd
+    template: po/xfce4-settings.pot
+    to: po/{lang}.po

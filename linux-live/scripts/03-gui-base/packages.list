@@ -16,11 +16,20 @@ libdrm-intel1
 libgl1-mesa-dri
 libglu1-mesa
 
+# ALSA routing profiles for integrated speakers, headsets and microphones
+alsa-ucm-conf -d=buster -d=beowulf -d=bionic
+
 # XRDP
 xrdp +pv=toolbox +pv=ultra && xorgxrdp
 
-# SVG
+# Image loaders
 librsvg2-common
+webp-pixbuf-loader
+heif-gdk-pixbuf
+
+# Fonts
+fonts-inter-minimal
+fonts-jetbrains-mono-minimal
 
 # Common components
 adwaita-icon-theme-antix

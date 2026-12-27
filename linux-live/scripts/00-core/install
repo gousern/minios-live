@@ -89,7 +89,6 @@ path-include=/usr/share/doc/*/copyright
 path-exclude=/usr/share/info/*
 path-exclude=/usr/share/help/*
 path-exclude=/usr/share/gnome/help/*
-path-exclude=/usr/lib/x86_64-linux-gnu/dri/d3d12_dri.so
 path-exclude=/usr/share/icons/*/192x192/*
 path-exclude=/usr/share/icons/*/256x256/*
 path-exclude=/usr/share/icons/*/480x480/*
@@ -156,6 +155,14 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
+# Enable time synchronization in the image without starting services in chroot.
+# Use the configured init system: /run does not identify the target init in chroot.
+if [ "${INIT_SYSTEM}" = "systemd" ]; then
+    systemctl enable systemd-timesyncd.service
+elif [ "${INIT_SYSTEM}" = "sysvinit" ]; then
+    update-rc.d chrony enable
+fi
+
 if [ "${DISTRIBUTION_PROFILE}" = "ubuntu" ]; then
     apt-get -y autoremove linux-modules-extra-* linux-firmware
 fi
@@ -215,6 +222,14 @@ EOF
 
     if [ -x /etc/init.d/minios-squashfs-shutdown-save ]; then
         minios-svc enable minios-squashfs-shutdown-save >/dev/null 2>&1
+    fi
+
+    # SysV has no equivalent of systemd's final switch back to
+    # /run/initramfs. Stop this service immediately before umountfs so the
+    # preserved dracut shutdown image takes control while its mounts exist.
+    if [ "${INITRAMFS_BUILDER:-}" = "dracut" ] && \
+        [ -x /etc/init.d/minios-dracut-shutdown ]; then
+        minios-svc enable minios-dracut-shutdown >/dev/null 2>&1
     fi
 
     if [ -f /etc/inittab ]; then

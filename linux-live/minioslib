@@ -12,6 +12,8 @@ SET_U=""
 LIVEKITNAME="minios"
 BEXT="sb"
 OUTPUT_MODE="console"
+LEGACY_DPKG_MARKER="var/lib/dpkg/.minios-cumulative-status"
+LEGACY_DPKG_MARKER_VALUE="minios-cumulative-status 1"
 
 kernel_family_for_suite() {
     case "$1" in
@@ -64,6 +66,14 @@ resolve_kernel_selection() {
     esac
     KERNEL_AUTO_SELECT="${AUTO_VALUE}"
 
+    # Trixie no longer provides an i386 distribution kernel. Resolve this here,
+    # including explicit distribution defaults in saved/generated build.conf.
+    if [ "${KERNEL_AUTO_SELECT}" = true ] &&
+        [ "$(kernel_debian_base_suite "${DISTRIBUTION}")" = trixie ] &&
+        [ "${DISTRIBUTION_ARCH}" = i386 ]; then
+        KERNEL_PROVIDER=minios
+    fi
+
     if [ "${KERNEL_PROVIDER}" = minios ]; then
         if [ "${KERNEL_AUTO_SELECT}" = true ]; then
             KERNEL_ARCH="${DEFAULT_KERNEL_ARCH}"
@@ -85,7 +95,7 @@ resolve_kernel_selection() {
         [ "${DISTRIBUTION_PROFILE}" = "ubuntu" ] && KERNEL_SOURCE_SUITE="${DISTRIBUTION}"
         if [ "${DISTRIBUTION_ARCH}" = "i386" ]; then
             case "${KERNEL_SOURCE_SUITE}" in
-            trixie | forky | testing | sid) KERNEL_SOURCE_SUITE=bookworm ;;
+            forky | testing | sid) KERNEL_SOURCE_SUITE=bookworm ;;
             esac
         fi
         KERNEL_PACKAGE_VERSION=""
@@ -212,11 +222,19 @@ common_variables() {
     declare_locales
 
     # List of variables passed to chroot.
-    VARIABLES="BUILD_SCRIPTS DEBIAN_FRONTEND_TYPE DESKTOP_ENVIRONMENT DISTRIBUTION DISTRIBUTION_PROFILE INIT_SYSTEM PACKAGE_VARIANT COMP_TYPE KERNEL KERNEL_VERSION KERNEL_ARCH KERNEL_AUTO_SELECT KERNEL_PROVIDER MINIOS_KERNEL_SERIES MINIOS_KERNEL_SERIES_RESOLVED KERNEL_DISTRIBUTION KERNEL_SOURCE_FAMILY KERNEL_SOURCE_SUITE KERNEL_APT_ARCH KERNEL_METAPACKAGE KERNEL_HEADER_METAPACKAGE KERNEL_REQUEST KERNEL_HEADER_REQUEST KERNEL_PACKAGE_VERSION KERNEL_SNAPSHOT_DATE KERNEL_UPDATE_POLICY KERNEL_PAYLOAD_MODE INSTALL_KERNEL KERNEL_FLAVOUR KERNEL_BUILD_DKMS INITRAMFS_BUILDER INITRAMFS_CRYPT LIVEKITNAME DISTRIBUTION_ARCH LOCALE LOCALES MULTILINGUAL LAYOUTDSC LAYOUTID LIVE_TIMEZONE MODULE LIVE_USERNAME LIVE_USER_PASSWORD LIVE_ROOT_PASSWORD LIVE_USER_PASSWORD_CRYPTED LIVE_ROOT_PASSWORD_CRYPTED BEXT EXPORT_LOGS USE_APT_CACHE USE_SHARED_APT_CACHE DEBUG_SET_ROOT_PASSWORD BOOTLOADER MENU_LANG USE_UBUNTU_PRO UBUNTU_PRO_TOKEN LIVE_KEYBOARD_MODEL LIVE_KEYBOARD_LAYOUTS LIVE_KEYBOARD_OPTIONS LIVE_KEYBOARD_VARIANTS"
+    VARIABLES="BUILD_SCRIPTS DEBIAN_FRONTEND_TYPE DESKTOP_ENVIRONMENT DISTRIBUTION DISTRIBUTION_PROFILE INIT_SYSTEM PACKAGE_VARIANT COMP_TYPE KERNEL KERNEL_VERSION KERNEL_ARCH KERNEL_AUTO_SELECT KERNEL_PROVIDER MINIOS_KERNEL_SERIES MINIOS_KERNEL_SERIES_RESOLVED KERNEL_DISTRIBUTION KERNEL_SOURCE_FAMILY KERNEL_SOURCE_SUITE KERNEL_APT_ARCH KERNEL_METAPACKAGE KERNEL_HEADER_METAPACKAGE KERNEL_REQUEST KERNEL_HEADER_REQUEST KERNEL_PACKAGE_VERSION KERNEL_SNAPSHOT_DATE KERNEL_UPDATE_POLICY KERNEL_PAYLOAD_MODE INSTALL_KERNEL KERNEL_FLAVOUR KERNEL_BUILD_DKMS INITRAMFS_BUILDER INITRAMFS_CRYPT LIVEKITNAME DISTRIBUTION_ARCH LOCALE LOCALES MULTILINGUAL LAYOUTDSC LAYOUTID LIVE_TIMEZONE MODULE LIVE_USERNAME LIVE_USER_PASSWORD LIVE_ROOT_PASSWORD LIVE_USER_PASSWORD_CRYPTED LIVE_ROOT_PASSWORD_CRYPTED BEXT DECOMPOSE_DPKG_STATUS EXPORT_LOGS USE_APT_CACHE USE_SHARED_APT_CACHE DEBUG_SET_ROOT_PASSWORD BOOTLOADER MENU_LANG USE_UBUNTU_PRO UBUNTU_PRO_TOKEN LIVE_KEYBOARD_MODEL LIVE_KEYBOARD_LAYOUTS LIVE_KEYBOARD_OPTIONS LIVE_KEYBOARD_VARIANTS"
 
     : "${container:=}"
     : "${MODULE:=}"
     : "${INIT_SYSTEM:=}"
+    : "${DECOMPOSE_DPKG_STATUS:=true}"
+    case "${DECOMPOSE_DPKG_STATUS}" in
+        true | false) ;;
+        *)
+            error "Unsupported DECOMPOSE_DPKG_STATUS: ${DECOMPOSE_DPKG_STATUS}; use true or false."
+            return 1
+            ;;
+    esac
     CONTAINER="false"
 
     if [[ (-f /.dockerenv || "${container}" = "podman") ]]; then
@@ -251,11 +269,9 @@ common_variables() {
         KERNEL_FLAVOUR="cloud"
     fi
 
-    if [ "${PACKAGE_VARIANT}" = "puzzle" ] || [ "${PACKAGE_VARIANT}" = "standard" ] || [ "${DESKTOP_ENVIRONMENT}" = "flux" ]; then
-        LIVE_MODULE_MODE="merged"
-    else
-        LIVE_MODULE_MODE="simple"
-    fi
+    # filter_modules changes these variables for individual modules.
+    BUILD_MODULE_FILTER_POLICY="${DESKTOP_ENVIRONMENT}:${PACKAGE_VARIANT}:${FILTER_MODULES:-false}:${FILTER_LEVEL:-}"
+    : "${LIVE_MODULE_MODE:=merged}"
 
     case "${DISTRIBUTION}" in
     stretch | buster | bullseye | bookworm | trixie | forky | testing | kali-rolling | sid | orel)
@@ -337,14 +353,17 @@ common_variables() {
             DISTRIBUTION_URL="http://deb.freexian.com/extended-lts"
         fi
         ;;
-    bullseye | bookworm | trixie | sid)
+    bullseye | bookworm | trixie | forky | testing | sid)
         if [ "${BUILD_FROM_SNAPSHOT}" = "true" ]; then
             DISTRIBUTION_URL="https://snapshot.debian.org/archive/debian/${SNAPSHOT_DATE}"
         else
             DISTRIBUTION_URL="http://deb.debian.org/debian"
         fi
         ;;
-    beowulf | chimaera | daedalus | excalibur)
+    beowulf)
+        DISTRIBUTION_URL="http://archive.devuan.org/merged"
+        ;;
+    chimaera | daedalus | excalibur)
         #DISTRIBUTION_URL="http://ftp.fau.de/devuan/merged"
         DISTRIBUTION_URL="http://deb.devuan.org/merged"
         ;;
@@ -1418,6 +1437,12 @@ new_run() {
 
 generate_chroot_configuration_file() {
     toggle_shell_options u
+    # The kernel resolver needs the build policy, never the subscription token.
+    local PRO_REQUIRED=false
+    if [ "${USE_UBUNTU_PRO:-false}" = true ] && [ -n "${UBUNTU_PRO_TOKEN:-}" ] &&
+        ubuntu_pro_is_available; then
+        PRO_REQUIRED=true
+    fi
     if [ "${DISTRIBUTION}" = "buster" ]; then
         LIVE_ROOT_PASSWORD_CRYPTED="${LIVE_ROOT_PASSWORD_CRYPTED_LEGACY}"
     fi
@@ -1478,7 +1503,9 @@ BEXT="${BEXT}"
 DEBIAN_FRONTEND_TYPE="${DEBIAN_FRONTEND_TYPE}"
 LIVEKITNAME="${LIVEKITNAME}"
 MODULE="${MODULE}"
+DECOMPOSE_DPKG_STATUS="${DECOMPOSE_DPKG_STATUS:-true}"
 USE_APT_CACHE="${USE_APT_CACHE}"
+UBUNTU_PRO_REQUIRED="${PRO_REQUIRED}"
 DEBUG_SET_ROOT_PASSWORD="${DEBUG_SET_ROOT_PASSWORD}"
 EOF
     toggle_shell_options u
@@ -1576,49 +1603,64 @@ ubuntu_pro_attach() {
     information "Activating Ubuntu Pro subscription..."
 
     # Update package lists first
-    run_with_spinner "Updating package lists" chroot "${CHROOT_DIR}" apt-get update -qq
+    run_with_spinner "Updating package lists" chroot "${CHROOT_DIR}" apt-get update -qq || return 1
 
     # Install or upgrade ubuntu-advantage-tools to ensure we have the latest version
     if ! chroot "${CHROOT_DIR}" dpkg -l ubuntu-advantage-tools >/dev/null 2>&1; then
         if [ "${VERBOSITY_LEVEL}" -ge 1 ]; then
             information "Installing ubuntu-advantage-tools package..."
         fi
-        run_with_spinner "Installing ubuntu-advantage-tools" chroot "${CHROOT_DIR}" apt-get install -y ubuntu-advantage-tools
+        run_with_spinner "Installing ubuntu-advantage-tools" chroot "${CHROOT_DIR}" apt-get install -y ubuntu-advantage-tools || return 1
     else
         # Upgrade to the latest version (important for Bionic which ships with old version 17)
         if [ "${VERBOSITY_LEVEL}" -ge 1 ]; then
             information "Upgrading ubuntu-advantage-tools to latest version..."
         fi
-        run_with_spinner "Upgrading ubuntu-advantage-tools" chroot "${CHROOT_DIR}" apt-get install --only-upgrade -y ubuntu-advantage-tools
+        run_with_spinner "Upgrading ubuntu-advantage-tools" chroot "${CHROOT_DIR}" apt-get install --only-upgrade -y ubuntu-advantage-tools || return 1
     fi
 
-    # Attach the token using 'pro' command (available after upgrade)
-    if chroot "${CHROOT_DIR}" pro attach "${TOKEN}" --no-auto-enable 2>&1 | tee /tmp/pro-attach.log; then
-        information "Ubuntu Pro successfully activated"
-
-        # Enable ESM repositories for fresh packages
-        if [ "${VERBOSITY_LEVEL}" -ge 1 ]; then
-            information "Enabling ESM repositories for security updates..."
-        fi
-
-        # Enable ESM Infra (infrastructure packages)
-        chroot "${CHROOT_DIR}" pro enable esm-infra --assume-yes 2>&1 | grep -v "^$" || true
-
-        # Enable ESM Apps (application packages) if available
-        chroot "${CHROOT_DIR}" pro enable esm-apps --assume-yes 2>&1 | grep -v "^$" || true
-
-        # Update package lists with Pro repositories
-        run_with_spinner "Updating package lists with Pro repositories" chroot "${CHROOT_DIR}" apt-get update -qq
-
-        information "Ubuntu Pro repositories are now active"
-        rm -f /tmp/pro-attach.log
-        return 0
-    else
+    # Do not mask a failed command behind tee/grep or a success message.
+    if ! chroot "${CHROOT_DIR}" pro attach "${TOKEN}" --no-auto-enable; then
         error "Failed to activate Ubuntu Pro subscription"
-        cat /tmp/pro-attach.log
-        rm -f /tmp/pro-attach.log
         return 1
     fi
+    information "Ubuntu Pro successfully activated"
+    information "Enabling ESM repositories for security updates..."
+
+    local SERVICE
+    for SERVICE in esm-infra esm-apps; do
+        if ! chroot "${CHROOT_DIR}" pro enable "${SERVICE}" --assume-yes; then
+            error "Failed to enable Ubuntu Pro service: ${SERVICE}"
+            ubuntu_pro_detach "${CHROOT_DIR}" || true
+            return 1
+        fi
+    done
+
+    if ! run_with_spinner "Updating package lists with Pro repositories" chroot "${CHROOT_DIR}" apt-get update -qq; then
+        error "Failed to update Ubuntu Pro package lists"
+        ubuntu_pro_detach "${CHROOT_DIR}" || true
+        return 1
+    fi
+
+    if ! chroot "${CHROOT_DIR}" pro status --format json |
+        jq -e 'any(.services[]; .name == "esm-infra" and .status == "enabled") and
+               any(.services[]; .name == "esm-apps" and .status == "enabled")' >/dev/null; then
+        error "Ubuntu Pro did not report both ESM services enabled"
+        ubuntu_pro_detach "${CHROOT_DIR}" || true
+        return 1
+    fi
+
+    # APT can succeed after a partial index update. Require both ESM indexes.
+    local POLICY
+    if ! POLICY="$(chroot "${CHROOT_DIR}" env LC_ALL=C apt-cache policy)" ||
+        ! grep -Fq "https://esm.ubuntu.com/infra/ubuntu ${DISTRIBUTION}-infra-security/main " <<<"${POLICY}" ||
+        ! grep -Fq "https://esm.ubuntu.com/apps/ubuntu ${DISTRIBUTION}-apps-security/main " <<<"${POLICY}"; then
+        error "Ubuntu Pro ESM package indexes are missing"
+        ubuntu_pro_detach "${CHROOT_DIR}" || true
+        return 1
+    fi
+    information "Ubuntu Pro repositories are now active"
+    return 0
 }
 
 # Deactivate Ubuntu Pro subscription in chroot environment
@@ -1642,61 +1684,47 @@ ubuntu_pro_detach() {
 
     information "Deactivating Ubuntu Pro subscription..."
 
-    # Detach the subscription using 'pro' command
-    chroot "${CHROOT_DIR}" pro detach --assume-yes 2>/dev/null || true
-
-    # Clean up all traces
+    # Detach before discarding local credentials; a failed detach is not success.
+    if ! chroot "${CHROOT_DIR}" pro detach --assume-yes; then
+        error "Failed to detach Ubuntu Pro subscription"
+        return 1
+    fi
     ubuntu_pro_cleanup_traces "${CHROOT_DIR}"
 }
 
-# Remove all traces of Ubuntu Pro from the system
-# Arguments:
-#   $1 - Path to chroot directory
-# Returns: 0 on success
+# Remove subscription state, not the public files shipped by ubuntu-pro-client.
+# Also works on an unmounted overlay upper, where chroot commands are invalid.
 ubuntu_pro_cleanup_traces() {
     current_function
 
     local CHROOT_DIR="${1}"
 
     if [ "${VERBOSITY_LEVEL}" -ge 1 ]; then
-        information "Removing Ubuntu Pro traces from the system..."
+        information "Removing Ubuntu Pro subscription traces from the system..."
     fi
 
-    # Remove Pro configuration and state directories
-    rm -rf "${CHROOT_DIR}/var/lib/ubuntu-advantage" 2>/dev/null || true
-    rm -rf "${CHROOT_DIR}/etc/ubuntu-advantage" 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/var/log/ubuntu-advantage"* 2>/dev/null || true
+    # uaclient.conf, the public /usr/share/keyrings/ubuntu-pro-*.gpg files and
+    # package-owned ESM preference files are needed on the next attachment.
+    # The preferences only match ESM origins and contain no credentials.
+    rm -rf "${CHROOT_DIR}/var/lib/ubuntu-advantage" || return 1
+    rm -f "${CHROOT_DIR}/var/log/ubuntu-advantage"* \
+        "${CHROOT_DIR}/etc/apt/sources.list.d/ubuntu-esm-"* \
+        "${CHROOT_DIR}/etc/apt/sources.list.d/ubuntu-pro-"* \
+        "${CHROOT_DIR}/etc/apt/auth.conf.d/"*ubuntu-advantage* \
+        "${CHROOT_DIR}/etc/apt/auth.conf.d/"*ubuntu-pro* \
+        "${CHROOT_DIR}/etc/apt/trusted.gpg.d/ubuntu-advantage-"* \
+        "${CHROOT_DIR}/etc/apt/trusted.gpg.d/ubuntu-pro-"* \
+        "${CHROOT_DIR}/etc/apt/trusted.gpg.d/ubuntu-esm-"* \
+        "${CHROOT_DIR}/var/lib/apt/lists/esm.ubuntu.com_"* \
+        "${CHROOT_DIR}/var/lib/apt/lists/partial/esm.ubuntu.com_"* \
+        "${CHROOT_DIR}/etc/systemd/system/multi-user.target.wants/ua-"* \
+        "${CHROOT_DIR}/etc/systemd/system/timers.target.wants/ua-"* || return 1
 
-    # Remove ESM and Pro source lists
-    rm -f "${CHROOT_DIR}/etc/apt/sources.list.d/ubuntu-"*".list" 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/apt/sources.list.d/ubuntu-esm-"*.list 2>/dev/null || true
-
-    # Remove authentication files for ESM repositories
-    rm -f "${CHROOT_DIR}/etc/apt/auth.conf.d/"*"ubuntu-advantage"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/apt/auth.conf.d/"*"ubuntu-pro"* 2>/dev/null || true
-
-    # Remove apt preferences for Pro
-    rm -f "${CHROOT_DIR}/etc/apt/preferences.d/ubuntu-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/apt/preferences.d/ubuntu-pro-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/apt/preferences.d/ubuntu-esm-"* 2>/dev/null || true
-
-    # Remove keyrings
-    rm -f "${CHROOT_DIR}/etc/apt/trusted.gpg.d/ubuntu-advantage-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/apt/trusted.gpg.d/ubuntu-pro-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/apt/trusted.gpg.d/ubuntu-esm-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/usr/share/keyrings/ubuntu-advantage-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/usr/share/keyrings/ubuntu-pro-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/usr/share/keyrings/ubuntu-esm-"* 2>/dev/null || true
-
-    # Remove Pro systemd services and timers
-    rm -f "${CHROOT_DIR}/etc/systemd/system/multi-user.target.wants/ua-"* 2>/dev/null || true
-    rm -f "${CHROOT_DIR}/etc/systemd/system/timers.target.wants/ua-"* 2>/dev/null || true
-
-    # Update apt cache after removing repositories
-    chroot "${CHROOT_DIR}" apt-get update -qq 2>/dev/null || true
+    # pro detach can recreate APT caches after chroot_cleanup has run.
+    apt_cache_cleanup "${CHROOT_DIR}" || return 1
 
     if [ "${VERBOSITY_LEVEL}" -ge 1 ]; then
-        information "Ubuntu Pro traces successfully removed"
+        information "Ubuntu Pro subscription traces successfully removed"
     fi
 }
 
@@ -1714,24 +1742,35 @@ create_apt_list() {
     esac
 
     if [ "${BUILD_FROM_SNAPSHOT}" = "true" ]; then
-        if [ "${DISTRIBUTION}" = "sid" ] || [ "${DISTRIBUTION}" = "bookworm" ]; then
-            echo "deb     https://snapshot.debian.org/archive/debian/${SNAPSHOT_DATE}/ ${DISTRIBUTION} main contrib non-free" >"${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}-snapshot.list"
-            echo "#deb-src https://snapshot.debian.org/archive/debian/${SNAPSHOT_DATE}/ ${DISTRIBUTION} main contrib non-free" >>"${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}-snapshot.list"
+        [ -f "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}-snapshot.list" ] && return 0
+        if [ "${APTSOURCE_TEMPLATE}" = debian ]; then
+            local security_suite="${DISTRIBUTION}-security" components="main contrib non-free"
+            case "${DISTRIBUTION}" in
+            buster) security_suite="buster/updates" ;;
+            bookworm | trixie | forky | testing | sid)
+                components+=" non-free-firmware"
+                ;;
+            esac
+            local omit_security=""
+            case "${DISTRIBUTION}" in
+            sid | bookworm) omit_security='/archive\/debian-security\//d' ;;
+            esac
+            sed -e "$omit_security" -e "s,distro,${DISTRIBUTION},g;s,datetime,${SNAPSHOT_DATE},g;s,security-suite,${security_suite},g;s,components,${components},g" \
+                "${BUILD_SCRIPTS_DIR}/aptsources/debian-snapshot.list" >"${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}-snapshot.list"
         else
             cp -f "${BUILD_SCRIPTS_DIR}/aptsources/${APTSOURCE_TEMPLATE}-snapshot.list" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}-snapshot.list"
             sed -i "s,distro,${DISTRIBUTION},g;s,datetime,${SNAPSHOT_DATE},g" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}-snapshot.list"
         fi
     else
-        if [ "${DISTRIBUTION}" = "beowulf" ] || [ "${DISTRIBUTION}" = "chimaera" ] || [ "${DISTRIBUTION}" = "daedalus" ] || [ "${DISTRIBUTION}" = "excalibur" ] || [ ! -f "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list" ]; then
-            cp -f "${BUILD_SCRIPTS_DIR}/aptsources/${APTSOURCE_TEMPLATE}.list" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
-            sed -i "s,distro,${DISTRIBUTION},g" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
-            sed -i "s,http://archive.ubuntu.com/ubuntu,${DISTRIBUTION_URL},g" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
-            case "${DISTRIBUTION}" in
-            daedalus | excalibur)
-                sed -i 's/main contrib non-free$/main contrib non-free non-free-firmware/' "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
-                ;;
-            esac
-        fi
+        [ -f "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list" ] && return 0
+        cp -f "${BUILD_SCRIPTS_DIR}/aptsources/${APTSOURCE_TEMPLATE}.list" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
+        sed -i "s,distro,${DISTRIBUTION},g" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
+        sed -i "s,http://archive.ubuntu.com/ubuntu,${DISTRIBUTION_URL},g" "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
+        case "${DISTRIBUTION}" in
+        daedalus | excalibur)
+            sed -i 's/main contrib non-free$/main contrib non-free non-free-firmware/' "${BUILD_SCRIPTS_DIR}/aptsources/${DISTRIBUTION}.list"
+            ;;
+        esac
     fi
 }
 
@@ -1748,6 +1787,7 @@ chroot_run() {
     add_chroot_configuration_files "${1}"
     chroot "${1}" /bin/bash <<EOF
 . /minioslib
+console_colors
 read_config /minios_build.conf "${VARIABLES}"
 export ${VARIABLES}
 ${@:2}
@@ -1807,6 +1847,9 @@ build_bootstrap() {
 
     directory_cleanup "${INSTALL_DIR}"
     directory_cleanup "${WORK_DIR}/image"
+    if [ -d "${WORK_DIR}/dpkg-inventory" ]; then
+        directory_cleanup "${WORK_DIR}/dpkg-inventory"
+    fi
 
     if [ "${USE_ROOTFS}" = "true" ]; then
         if [ -f "${ROOTFS_TARBALL}" ]; then
@@ -1897,7 +1940,7 @@ copy_build_scripts() {
     # Build scripts come from the host checkout; host uid/gid must not leak into the chroot.
     rsync -a --delete --no-owner --no-group --exclude='.git' "${BUILD_SCRIPTS_DIR}/" "${DESTINATION}/${BUILD_SCRIPTS}/"
 
-    cp $BUILD_CONF "${DESTINATION}/${BUILD_SCRIPTS}"
+    cp -- "${BUILD_CONF}" "${DESTINATION}/${BUILD_SCRIPTS}/build.conf"
 
     chmod +x "${DESTINATION}/${BUILD_SCRIPTS}/install-chroot"
 }
@@ -1967,8 +2010,8 @@ build_chroot() {
 
         if grep -q 'deb\.freexian\.com/extended-lts' "${INSTALL_DIR}/etc/apt/sources.list"; then
             if ! cache_restore "etc/apt/trusted.gpg.d/freexian-archive-extended-lts.gpg"; then
-                curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 -k \
-                    http://deb.freexian.com/extended-lts/archive-key.gpg \
+                curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 \
+                    https://deb.freexian.com/extended-lts/archive-key.gpg \
                     >"${INSTALL_DIR}/etc/apt/trusted.gpg.d/freexian-archive-extended-lts.gpg"
                 cache_cp "etc/apt/trusted.gpg.d/freexian-archive-extended-lts.gpg"
             fi
@@ -2109,18 +2152,62 @@ build_live() {
 
     [[ "${CONTAINER,,}" == "true" ]] && export SKIP_SETUP_HOST="false" && ensure_host_prerequisites
 
+    validate_cached_module_dpkg_status || return 1
+    if [ ! -f "${INSTALL_DIR}/var/lib/dpkg/status" ]; then
+        error "The core build root is missing its dpkg status file; rebuild the core build root."
+        return 1
+    fi
     copy_build_scripts
 
     mkdir -p "${WORK_DIR}/image/${LIVEKITNAME}"/{boot,changes,modules}
 
-    # create compressed 00-core.sb
-    mkmod_corefs "${INSTALL_DIR}"
-    information "Compression of ${YELLOW}core${ENDCOLOR} data is in progress ..."
-    mksquashfs ${COREFS} "${WORK_DIR}/image/${LIVEKITNAME}/00-core-${DISTRIBUTION_ARCH}.${BEXT}" -comp "${COMP_TYPE}" ${ADDITIONAL_COMP_OPTS} -b 1024K -always-use-fragments -noappend -quiet -progress || {
-        error "Failed to compress ${YELLOW}core${ENDCOLOR} data."
-        exit 1
-    }
+    local CORE_SOURCE="${INSTALL_DIR}" EXPORT_ROOT="" RESULT=0
+    local CORE_MODULE="${WORK_DIR}/image/${LIVEKITNAME}/00-core-${DISTRIBUTION_ARCH}.${BEXT}"
+    local -a DPKG_EXPORT_OPTIONS=()
+    if [ "${DECOMPOSE_DPKG_STATUS}" = true ]; then
+        # A decomposed core must also carry the live consumer and converter.
+        local LIVE_CONFIG_VERSION
+        if ! LIVE_CONFIG_VERSION=$(chroot "${INSTALL_DIR}" dpkg-query -W -f='${Version}' minios-live-config) ||
+            ! dpkg --compare-versions "${LIVE_CONFIG_VERSION}" ge 12.0.0; then
+            error "Format-1 modules require minios-live-config >= 12.0.0 in the core build root."
+            return 1
+        fi
+        if [ ! -x "${INSTALL_DIR}/usr/bin/minios-dpkg-state" ]; then
+            error "Format-1 modules require minios-dpkg-state in the core build root; rerun build-chroot."
+            return 1
+        fi
 
+        # Keep the mutable core database intact for subsequent builds.
+        EXPORT_ROOT=$(mktemp -d "${WORK_DIR}/status-export.XXXXXX") || return 1
+        CORE_SOURCE="${EXPORT_ROOT}/merged"
+        mkdir -p "${EXPORT_ROOT}"/{upper,work,merged}
+        mount -t overlay overlay -o "lowerdir=${INSTALL_DIR},upperdir=${EXPORT_ROOT}/upper,workdir=${EXPORT_ROOT}/work" "${CORE_SOURCE}" || {
+            rm -rf -- "${EXPORT_ROOT}"
+            return 1
+        }
+        minios_module_dpkg_state pack "${CORE_SOURCE}" /dev/null || RESULT=1
+    elif [ -e "${INSTALL_DIR}/var/lib/dpkg/status.d" ]; then
+        error "Cannot export a decomposed build root in legacy mode; rebuild the core build root."
+        return 1
+    fi
+    # create compressed 00-core.sb
+    if [ "${RESULT}" -eq 0 ]; then
+        set_module_dpkg_export_options "${CORE_SOURCE}" true
+        information "Compression of ${YELLOW}core${ENDCOLOR} data is in progress ..."
+        if ! mkmod_corefs "${CORE_SOURCE}" ||
+            ! mksquashfs ${COREFS} "${CORE_MODULE}" -comp "${COMP_TYPE}" ${ADDITIONAL_COMP_OPTS} -b 1024K -always-use-fragments -noappend -quiet -progress "${DPKG_EXPORT_OPTIONS[@]}"; then
+            error "Failed to compress ${YELLOW}core${ENDCOLOR} data."
+            RESULT=1
+        elif [ "${REMOVE_DPKG_DB:-false}" = true ]; then
+            store_build_dpkg_inventory "${CORE_SOURCE}" "${CORE_MODULE}" || RESULT=1
+        fi
+    fi
+    cd "${WORK_DIR}" || return 1
+    if [ -n "${EXPORT_ROOT}" ]; then
+        umount "${CORE_SOURCE}" || return 1
+        rm -rf -- "${EXPORT_ROOT}"
+    fi
+    return "${RESULT}"
 }
 
 build_config() {
@@ -2250,48 +2337,6 @@ fi"
         # Create multilingual SYSLINUX configuration for all SYSLINUX modes
         information "Creating multilingual SYSLINUX configuration..."
 
-        # Create main language selection menu
-        cat <<EOF >"${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/syslinux.multilang.cfg"
-${SYSLINUX_SERIAL_SETTINGS}
-UI vesamenu.c32
-
-PROMPT 0
-TIMEOUT 100
-
-MENU CLEAR
-MENU BACKGROUND ../bootlogo788.png
-MENU RESOLUTION 800 600
-
-MENU WIDTH 97
-MENU MARGIN 15
-MENU ROWS 9
-MENU TABMSGROW 26
-MENU CMDLINEROW 21
-MENU HSHIFT 0
-MENU VSHIFT 10
-MENU HELPMSGENDROW 27
-MENU TIMEOUTROW 22
-
-MENU COLOR BORDER  30;40      #00000000 #00000000 none
-MENU COLOR SEL     47;30      #FF000000 #40FFFFFF none
-MENU COLOR UNSEL   37;40      #99FFFFFF #00000000 none
-MENU COLOR TABMSG  32;40      #FFA500   #00000000 none
-
-F1 help/en_US.txt zblack.png
-
-MENU AUTOBOOT Press Esc for options, automatic boot in # second{,s} ...
-MENU TABMSG [F1] help                                                        [Tab] cmdline >
-
-MENU TITLE Choose Language
-
-LABEL en_US
-MENU LABEL English
-CONFIG lang/en_US.cfg
-
-# Boot menu language: English only (all other boot menu languages removed)
-
-EOF
-
         # Create fonts and lang directories
         mkdir -p "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/fonts" "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/lang"
 
@@ -2305,7 +2350,6 @@ EOF
 
         # Generate configurations for each language
         for CURRENT_LANG in en_US ru_RU de_DE es_ES fr_FR id_ID it_IT pt_BR pt_PT; do
-            local MO_FILE="${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/locale/${CURRENT_LANG}.mo"
             local FONT_FILE=$(get_language_font "$CURRENT_LANG")
             local LOCALE_UTF="${CURRENT_LANG}.UTF-8"
 
@@ -2318,44 +2362,33 @@ EOF
                 local KEYBOARD=$(get_language_keyboard "$CURRENT_LANG")
             fi
 
-            # Extract translations from mo file if it exists
+            # Share menu terminology and mode explanations with GRUB.
             local RESUME="Start MiniOS"
             local START_NEW="Start a new session"
             local CHOOSE_SESSION="Choose a saved session"
             local FRESH_START="Start without saving"
             local COPY_RAM="Run from RAM"
-            local PRESS_ESC="Press Esc for options, automatic boot in # second{,s} ..."
-            local F1_HELP="[F1] help"
-            local TAB_CMDLINE="[Tab] cmdline >"
+            local AUTOBOOT="Starting MiniOS in # second{,s} ..."
+            local MENU_HINT="[Enter] Start  [F1] Help  [F2] Language  [Tab] Edit options"
             local CHOOSE_LANGUAGE="Choose Language"
+            local LANGUAGE_HINT="[Enter] Apply language  [Esc] Back without changes"
 
             # Parse translations from po file
             local PO_FILE="${BUILD_SCRIPTS_DIR}/bootfiles/boot/grub/po/${CURRENT_LANG}.po"
-            if [ -f "$PO_FILE" ]; then
-                local TEMP_RESUME=$(awk '/^msgid "Start MiniOS"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_START_NEW=$(awk '/^msgid "Start a new session"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_CHOOSE_SESSION=$(awk '/^msgid "Choose a saved session"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_FRESH_START=$(awk '/^msgid "Start without saving"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_COPY_RAM=$(awk '/^msgid "Run from RAM"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_PRESS_ESC=$(awk '/^msgid "Press Esc for options, automatic boot in # second/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_F1_HELP=$(awk '/^msgid "\[F1\] help"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_TAB_CMDLINE=$(awk '/^msgid "\[Tab\] cmdline >"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-                local TEMP_CHOOSE_LANGUAGE=$(awk '/^msgid "Choose Language"/{getline; gsub(/^msgstr "|"$/, ""); if($0 != "") print; exit}' "$PO_FILE")
-
-                # Use translations if found
-                [ -n "$TEMP_RESUME" ] && RESUME="$TEMP_RESUME"
-                [ -n "$TEMP_START_NEW" ] && START_NEW="$TEMP_START_NEW"
-                [ -n "$TEMP_CHOOSE_SESSION" ] && CHOOSE_SESSION="$TEMP_CHOOSE_SESSION"
-                [ -n "$TEMP_FRESH_START" ] && FRESH_START="$TEMP_FRESH_START"
-                [ -n "$TEMP_COPY_RAM" ] && COPY_RAM="$TEMP_COPY_RAM"
-                [ -n "$TEMP_PRESS_ESC" ] && PRESS_ESC="$TEMP_PRESS_ESC"
-                [ -n "$TEMP_F1_HELP" ] && F1_HELP="$TEMP_F1_HELP"
-                [ -n "$TEMP_TAB_CMDLINE" ] && TAB_CMDLINE="$TEMP_TAB_CMDLINE"
-                [ -n "$TEMP_CHOOSE_LANGUAGE" ] && CHOOSE_LANGUAGE="$TEMP_CHOOSE_LANGUAGE"
-            fi
+            local TRANSLATIONS_FILE
+            TRANSLATIONS_FILE="$(parse_po_file "$PO_FILE")" || TRANSLATIONS_FILE=""
+            RESUME="$(get_translation "$TRANSLATIONS_FILE" "$RESUME")"
+            START_NEW="$(get_translation "$TRANSLATIONS_FILE" "$START_NEW")"
+            CHOOSE_SESSION="$(get_translation "$TRANSLATIONS_FILE" "$CHOOSE_SESSION")"
+            FRESH_START="$(get_translation "$TRANSLATIONS_FILE" "$FRESH_START")"
+            COPY_RAM="$(get_translation "$TRANSLATIONS_FILE" "$COPY_RAM")"
+            AUTOBOOT="$(get_translation "$TRANSLATIONS_FILE" "$AUTOBOOT")"
+            MENU_HINT="$(get_translation "$TRANSLATIONS_FILE" "$MENU_HINT")"
+            CHOOSE_LANGUAGE="$(get_translation "$TRANSLATIONS_FILE" "$CHOOSE_LANGUAGE")"
+            LANGUAGE_HINT="$(get_translation "$TRANSLATIONS_FILE" "$LANGUAGE_HINT")"
 
             # Create configuration with appropriate encoding based on language
-            local ENCODING=""
+            local ENCODING="UTF-8"
             local OUTPUT_FILE="${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/lang/${CURRENT_LANG}.cfg"
 
             case "$CURRENT_LANG" in
@@ -2370,31 +2403,27 @@ EOF
                 ;;
             esac
 
-            # Determine help file (localized or fallback to English)
-            local HELP_FILE="help/${CURRENT_LANG}.txt"
-            if [ ! -f "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/${HELP_FILE}" ]; then
-                HELP_FILE="help/en_US.txt"
-            fi
+            local HELP_FILE="help/modes_${CURRENT_LANG}.txt"
 
             # Generate configuration
             (
                 cat <<EOF
 ${SYSLINUX_SERIAL_SETTINGS}
 FONT ${FONT_FILE}
-UI vesamenu.c32
+UI minios-menu.c32
 
 PROMPT 0
 TIMEOUT 100
+DEFAULT default
 
 MENU CLEAR
-MENU HIDDEN
-MENU HIDDENKEY Enter default
+MENU HIDDENKEY F2 minios-language
 MENU BACKGROUND ../bootlogo788.png
 MENU RESOLUTION 800 600
 
 MENU WIDTH 97
 MENU MARGIN 15
-MENU ROWS 6
+MENU ROWS 5
 MENU TABMSGROW 24
 MENU CMDLINEROW 21
 MENU HSHIFT 0
@@ -2409,55 +2438,55 @@ MENU COLOR TABMSG  32;40      #FFA500   #00000000 none
 
 F1 ${HELP_FILE} zblack.png
 
-MENU AUTOBOOT ${PRESS_ESC}
-MENU TABMSG ${F1_HELP}                                                        ${TAB_CMDLINE}
+MENU AUTOBOOT ${AUTOBOOT}
+MENU TABMSG ${MENU_HINT}
 
 LABEL default
 MENU LABEL ${RESUME}
 KERNEL /${LIVEKITNAME}/boot/${VMLINUZNAME}
-APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=aufs perchdir=resume locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
+APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=resume locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
 
 LABEL perch
 MENU LABEL ${START_NEW}
 KERNEL /${LIVEKITNAME}/boot/${VMLINUZNAME}
-APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=aufs perchdir=new locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
+APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=setup locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
 
 LABEL asksession
 MENU LABEL ${CHOOSE_SESSION}
 KERNEL /${LIVEKITNAME}/boot/${VMLINUZNAME}
-APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=aufs perchdir=ask locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
+APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=ask locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
 
 LABEL live
 MENU LABEL ${FRESH_START}
 KERNEL /${LIVEKITNAME}/boot/${VMLINUZNAME}
-APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=aufs locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
+APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
 
 LABEL toram
 MENU LABEL ${COPY_RAM}
 KERNEL /${LIVEKITNAME}/boot/${VMLINUZNAME}
-APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=aufs toram locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
+APPEND vga=788 initrd=/${LIVEKITNAME}/boot/${INITRFSNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} toram locales=${LOCALE_UTF}$([ -n "${TIMEZONE}" ] && echo " timezone=${TIMEZONE}")$([ -n "${KEYBOARD}" ] && echo " keyboard-layouts=${KEYBOARD}")
 
-# AUFS is the default union. SYSLINUX has no boot-time variables, so the
-# OverlayFS choice is a second menu that carries union=overlayfs on every
-# entry and links back here.
-LABEL union_pick
-MENU LABEL ^Union filesystem: switch to OverlayFS
-CONFIG lang/${CURRENT_LANG}-overlayfs.cfg
+LABEL minios-language
+MENU HIDE
+CONFIG lang/select_${CURRENT_LANG}.cfg
 
 EOF
-            ) | if [ -n "$ENCODING" ] && command -v iconv >/dev/null 2>&1; then
-                iconv -f UTF-8 -t "$ENCODING" >"$OUTPUT_FILE" 2>/dev/null
-            else
-                cat >"$OUTPUT_FILE"
-            fi
+            ) | iconv -f UTF-8 -t "${ENCODING}//TRANSLIT" >"$OUTPUT_FILE" || return 1
 
-            # OverlayFS twin of this menu: same entries, union=overlayfs, and
-            # a link back to the AUFS menu.
-            sed -e 's/ union=aufs / union=overlayfs /g' \
-                -e 's/\^Union filesystem: switch to OverlayFS$/^Union filesystem: switch to AUFS (default)/' \
-                -e "s|^CONFIG lang/${CURRENT_LANG}-overlayfs.cfg$|CONFIG lang/${CURRENT_LANG}.cfg|" \
-                "$OUTPUT_FILE" >"${OUTPUT_FILE%.cfg}-overlayfs.cfg"
+            create_syslinux_navigation "$CURRENT_LANG" "$FONT_FILE" "$ENCODING" \
+                "$CHOOSE_LANGUAGE" "$LANGUAGE_HINT" "$TRANSLATIONS_FILE" || return 1
+            [ -z "$TRANSLATIONS_FILE" ] || rm -f "$TRANSLATIONS_FILE"
         done
+
+        # The initial menu must leave locale selection to config.conf. A language
+        # explicitly chosen with F2 still uses lang/en_US.cfg (or another
+        # language file), where locales= overrides the saved preference.
+        cp "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/lang/en_US.cfg" \
+            "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/syslinux.multilang.cfg"
+        sed -i 's/ locales=en_US.UTF-8//g' \
+            "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/syslinux.multilang.cfg"
+        cp "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/syslinux.multilang.cfg" \
+            "${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux/syslinux.cfg"
 
         information "Created multilingual SYSLINUX configuration with support for all available languages"
 
@@ -2482,9 +2511,11 @@ EOF
 
     # Create multilingual GRUB configuration (always needed for UEFI)
     information "Creating multilingual GRUB configuration..."
-    cat <<EOF >"${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/grub.multilang.cfg"
-set default=0
-set timeout=10
+    cat <<EOF >"${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/languages.cfg"
+set default="\$lang"
+set timeout=-1
+set minios_interactive=1
+export minios_interactive
 set message="Loading kernel and ramdisk..."
 
 # Initialize GRUB 2.12 graphical output before loading the theme.
@@ -2497,18 +2528,123 @@ set localedir=\$prefix/locale
 # Language selection (title in theme)
 
 # Language selection
-menuentry "English" {
+menuentry "English" --id en_US {
     lang="en_US"
+    lang_selected=1
     lang_utf="en_US.UTF-8"
     lang_timezone=""
     lang_keyboard=""
     export lang
+    export lang_selected
     export lang_utf
     export lang_timezone
     export lang_keyboard
     configfile /${LIVEKITNAME}/boot/grub/main.cfg
 }
-# Boot menu language: English only (all other boot menu languages removed)
+menuentry "Русский" --id ru_RU {
+    lang="ru_RU"
+    lang_selected=1
+    lang_utf="ru_RU.UTF-8"
+    lang_timezone="Europe/Moscow"
+    lang_keyboard="us,ru"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Deutsch" --id de_DE {
+    lang="de_DE"
+    lang_selected=1
+    lang_utf="de_DE.UTF-8"
+    lang_timezone="Europe/Berlin"
+    lang_keyboard="us,de"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Español" --id es_ES {
+    lang="es_ES"
+    lang_selected=1
+    lang_utf="es_ES.UTF-8"
+    lang_timezone="Europe/Madrid"
+    lang_keyboard="us,es"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Français" --id fr_FR {
+    lang="fr_FR"
+    lang_selected=1
+    lang_utf="fr_FR.UTF-8"
+    lang_timezone="Europe/Paris"
+    lang_keyboard="us,fr"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Bahasa Indonesia" --id id_ID {
+    lang="id_ID"
+    lang_selected=1
+    lang_utf="id_ID.UTF-8"
+    lang_timezone="Asia/Jakarta"
+    lang_keyboard="id"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Italiano" --id it_IT {
+    lang="it_IT"
+    lang_selected=1
+    lang_utf="it_IT.UTF-8"
+    lang_timezone="Europe/Rome"
+    lang_keyboard="us,it"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Português (Brasil)" --id pt_BR {
+    lang="pt_BR"
+    lang_selected=1
+    lang_utf="pt_BR.UTF-8"
+    lang_timezone="America/Sao_Paulo"
+    lang_keyboard="us,br"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
+menuentry "Português (Portugal)" --id pt_PT {
+    lang="pt_PT"
+    lang_selected=1
+    lang_utf="pt_PT.UTF-8"
+    lang_timezone="Europe/Lisbon"
+    lang_keyboard="us,pt"
+    export lang
+    export lang_selected
+    export lang_utf
+    export lang_timezone
+    export lang_keyboard
+    configfile /${LIVEKITNAME}/boot/grub/main.cfg
+}
 
 # Help text handled by theme
 
@@ -2541,8 +2677,8 @@ fi
 set color_normal=light-gray/black
 set color_highlight=white/black
 
-if [ -e /minios/boot/bootlogo791.png ]; then
-    set theme=/minios/boot/grub/minios-theme/theme.txt
+if [ -e /${LIVEKITNAME}/boot/bootlogo791.png ]; then
+    set theme=/${LIVEKITNAME}/boot/grub/minios-theme/languages_\$lang.txt
 else
     set color_normal=white/black
     set color_highlight=black/white
@@ -2552,113 +2688,43 @@ ${GRUB_TERMINAL_SETTINGS}
 
 EOF
 
-    # Emit the five boot menu entries for one union filesystem.
-    # $1 = value for the union= kernel parameter (aufs or overlayfs)
-    #
-    # AUFS and OverlayFS are generated from this one source so the two menu
-    # sets can never drift apart.
-    grub_menu_entries() {
-        local UNION_FS="$1"
-        cat <<EOF
-menuentry "\$resume" --class resume {
-    echo \$loading
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=resume locales=\$lang_utf \$extra_params
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "\$newsession" --class new {
-    echo \$loading
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=new locales=\$lang_utf \$extra_params
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "\$choosesession" --class switch {
-    echo \$loading
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=ask locales=\$lang_utf \$extra_params
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "\$freshstart" --class live {
-    echo \$loading
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} locales=\$lang_utf \$extra_params
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "\$copyram" --class ram {
-    echo \$loading
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} toram locales=\$lang_utf \$extra_params
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "Start MiniOS and create the persistence image" --class mkfs {
-    echo \$loading
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=resume perchformat=1 locales=\$lang_utf \$extra_params
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+    local GRUB_PREPARE_BOOT
+    GRUB_PREPARE_BOOT=$(cat <<EOF
+# Keep the current GRUB root if the kernel is there.
+# Skip the UUID hint for virtual roots: Linux may not see them as devices.
+# For an installed copy, use bootuuid=<target filesystem UUID> in place of \$minios_bootuuid_param.
+function minios_prepare_boot {
+    set minios_bootuuid_param=""
+    set minios_bootuuid=""
+    if [ ! -f /${LIVEKITNAME}/boot/${VMLINUZNAME} ]; then
+        search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
+    fi
+    if [ -f /${LIVEKITNAME}/boot/${VMLINUZNAME} ]; then
+        if regexp '^(hd|cd)[0-9]+(,.*)?$' "\$root"; then
+            if probe --fs-uuid --set=minios_bootuuid "\$root"; then
+                if [ -n "\$minios_bootuuid" ]; then
+                    set minios_bootuuid_param="bootuuid=\$minios_bootuuid"
+                fi
+            fi
+        fi
+    fi
 }
 EOF
-    }
-
-    # The same entries as plain English text, for grub.template.cfg.
-    # $1 = value for the union= kernel parameter (aufs or overlayfs)
-    grub_template_menu_entries() {
-        local UNION_FS="$1"
-        cat <<EOF
-menuentry "Start MiniOS" --class resume {
-    echo \$message
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=resume
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "Start a new session" --class new {
-    echo \$message
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=new
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "Choose a saved session" --class switch {
-    echo \$message
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=ask
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "Start without saving" --class live {
-    echo \$message
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS}
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "Run from RAM" --class ram {
-    echo \$message
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} toram
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-menuentry "Start MiniOS and create the persistence image" --class mkfs {
-    echo \$message
-    search --set -f /${LIVEKITNAME}/boot/${VMLINUZNAME}
-    set gfxpayload=\$gfxpayload
-    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} union=${UNION_FS} perchdir=resume perchformat=1
-    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
-}
-EOF
-    }
+)
 
     # Create main menu config
     cat <<EOF >"${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/main.cfg"
 set default=0
-set timeout=10
+if [ "\$minios_interactive" = "1" ]; then
+    set timeout=-1
+else
+    set timeout=10
+fi
+if [ -z "\$lang" ]; then
+    set lang=en_US
+    set lang_utf=en_US.UTF-8
+fi
+export lang lang_utf lang_timezone lang_keyboard
 
 # Initialize GRUB 2.12 graphical output before loading the theme.
 echo -n ""
@@ -2670,6 +2736,10 @@ set localedir=\$prefix/locale
 
 # Build extra boot parameters (timezone and keyboard) only if set
 set extra_params=""
+set locale_param=""
+if [ "\$lang_selected" = "1" ]; then
+    set locale_param="locales=\$lang_utf"
+fi
 if [ -n "\$lang_timezone" ]; then
     set extra_params="timezone=\$lang_timezone"
 fi
@@ -2755,14 +2825,45 @@ fi
 
 ${GRUB_TERMINAL_SETTINGS}
 
-$(grub_menu_entries aufs)
+${GRUB_PREPARE_BOOT}
 
-# AUFS carries the default menu. OverlayFS is offered one level deeper so a
-# slow or incompatible kernel can still boot it without hardcoding it for
-# everyone.
-submenu "Boot with OverlayFS (default: AUFS)" {
-$(grub_menu_entries overlayfs)
+menuentry "\$resume" --class resume {
+    echo \$loading
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=resume \$minios_bootuuid_param \$locale_param \$extra_params
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
 }
+menuentry "\$newsession" --class new {
+    echo \$loading
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=setup \$minios_bootuuid_param \$locale_param \$extra_params
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "\$choosesession" --class switch {
+    echo \$loading
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=ask \$minios_bootuuid_param \$locale_param \$extra_params
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "\$freshstart" --class live {
+    echo \$loading
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} \$minios_bootuuid_param \$locale_param \$extra_params
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "\$copyram" --class ram {
+    echo \$loading
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} toram \$minios_bootuuid_param \$locale_param \$extra_params
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+
+source /${LIVEKITNAME}/boot/grub/navigation.cfg
 
 EOF
 
@@ -2813,20 +2914,275 @@ fi
 
 ${GRUB_TERMINAL_SETTINGS}
 
-$(grub_template_menu_entries aufs)
+${GRUB_PREPARE_BOOT}
 
-# AUFS carries the default menu. OverlayFS is offered one level deeper so a
-# slow or incompatible kernel can still boot it without hardcoding it for
-# everyone.
-submenu "Boot with OverlayFS (default: AUFS)" {
-$(grub_template_menu_entries overlayfs)
+menuentry "Start MiniOS" --class resume {
+    echo \$message
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=resume \$minios_bootuuid_param
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "Start a new session" --class new {
+    echo \$message
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=setup \$minios_bootuuid_param
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "Choose a saved session" --class switch {
+    echo \$message
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} perchdir=ask \$minios_bootuuid_param
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "Start without saving" --class live {
+    echo \$message
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} \$minios_bootuuid_param
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
+}
+menuentry "Run from RAM" --class ram {
+    echo \$message
+    minios_prepare_boot
+    set gfxpayload=\$gfxpayload
+    linux /${LIVEKITNAME}/boot/${VMLINUZNAME} ${DEFAULT_SETTINGS} ${BOOT_SETTINGS} toram \$minios_bootuuid_param
+    initrd /${LIVEKITNAME}/boot/${INITRFSNAME}
 }
 
+source /${LIVEKITNAME}/boot/grub/navigation.cfg
+
+EOF
+
+    create_grub_navigation
+
+    # Multilingual media starts directly with the English boot modes.
+    cat <<EOF >"${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/grub.multilang.cfg"
+set lang=en_US
+set lang_utf=en_US.UTF-8
+set lang_timezone=""
+set lang_keyboard=""
+export lang lang_utf lang_timezone lang_keyboard
+source /${LIVEKITNAME}/boot/grub/main.cfg
 EOF
 
     # Create active grub.cfg as copy of multilingual configuration
     cp "${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/grub.multilang.cfg" "${WORK_DIR}/image/${LIVEKITNAME}/boot/grub/grub.cfg"
     information "Created multilingual GRUB configuration"
+}
+
+create_syslinux_navigation() (
+    set -o pipefail
+    local CURRENT_LANG="$1" FONT_FILE="$2" ENCODING="$3"
+    local CHOOSE_LANGUAGE="$4" LANGUAGE_HINT="$5" TRANSLATIONS_FILE="$6"
+    local SYSLINUX_DIR="${WORK_DIR}/image/${LIVEKITNAME}/boot/syslinux"
+    local LANG_CODE LANG_NAME TEXT
+
+    # CONFIG starts a new menu instance. Override its initial countdown when
+    # returning from the language picker or applying a language.
+    cat <<EOF >"${SYSLINUX_DIR}/lang/${CURRENT_LANG}-interactive.cfg"
+${SYSLINUX_SERIAL_SETTINGS}
+INCLUDE lang/${CURRENT_LANG}.cfg
+TIMEOUT 0
+EOF
+
+    {
+        cat <<EOF
+${SYSLINUX_SERIAL_SETTINGS}
+FONT ${FONT_FILE}
+UI minios-menu.c32
+PROMPT 0
+TIMEOUT 0
+DEFAULT ${CURRENT_LANG}
+
+MENU CLEAR
+MENU HIDDENKEY Esc minios-back
+MENU BACKGROUND ../bootlogo788.png
+MENU RESOLUTION 800 600
+MENU WIDTH 97
+MENU MARGIN 15
+MENU ROWS 9
+MENU TABMSGROW 26
+MENU CMDLINEROW 21
+MENU HSHIFT 0
+MENU VSHIFT 10
+MENU HELPMSGENDROW 27
+MENU TIMEOUTROW 22
+MENU COLOR BORDER  30;40      #00000000 #00000000 none
+MENU COLOR SEL     47;30      #FF000000 #40FFFFFF none
+MENU COLOR UNSEL   37;40      #99FFFFFF #00000000 none
+MENU COLOR TABMSG  32;40      #FFA500   #00000000 none
+MENU TITLE ${CHOOSE_LANGUAGE}
+MENU TABMSG ${LANGUAGE_HINT}
+F1 help/modes_${CURRENT_LANG}.txt zblack.png
+
+EOF
+        # The 256-glyph SYSLINUX fonts cannot show all native language names
+        # together. Keep the common ASCII names readable in every code page.
+        while IFS='|' read -r LANG_CODE LANG_NAME; do
+            cat <<EOF
+LABEL ${LANG_CODE}
+MENU LABEL ${LANG_NAME}
+CONFIG lang/${LANG_CODE}-interactive.cfg
+
+EOF
+        done <<'LANGUAGES'
+en_US|English
+ru_RU|Russian
+de_DE|German
+es_ES|Spanish
+fr_FR|French
+id_ID|Indonesian
+it_IT|Italian
+pt_BR|Portuguese (Brazil)
+pt_PT|Portuguese (Portugal)
+LANGUAGES
+        cat <<EOF
+LABEL minios-back
+MENU HIDE
+CONFIG lang/${CURRENT_LANG}-interactive.cfg
+EOF
+    } | iconv -f UTF-8 -t "${ENCODING}//TRANSLIT" >"${SYSLINUX_DIR}/lang/select_${CURRENT_LANG}.cfg" || return 1
+
+    mkdir -p "${SYSLINUX_DIR}/help"
+    # F1 is a single readable page, rather than a long parameter reference
+    # that scrolls its own heading and first paragraphs off the screen.
+    {
+        while IFS= read -r TEXT; do
+            if [ -n "$TEXT" ]; then
+                get_translation "$TRANSLATIONS_FILE" "$TEXT"
+            else
+                printf '\n'
+            fi
+        done <<'HELP'
+MiniOS boot modes
+
+Start MiniOS
+Resume the last saved session, if available. Recommended for normal use.
+
+Start a new session
+Set up a new saved session. Existing sessions are kept.
+
+Choose a saved session
+Choose which saved session to restore during startup.
+
+Start without saving
+Start clean, without restoring a session or saving changes.
+
+Run from RAM
+Copy the system to RAM before starting. Needs extra RAM and startup time.
+
+A saved session keeps your settings and files between restarts.
+Saving requires writable storage.
+[F2] changes the menu and system language, keyboard and time zone defaults.
+[Tab] edits boot parameters for the selected mode.
+
+Press any key to return to the menu.
+HELP
+    } | iconv -f UTF-8 -t "${ENCODING}//TRANSLIT" | LC_ALL=C fmt -s -w 96 \
+        >"${SYSLINUX_DIR}/help/modes_${CURRENT_LANG}.txt" || return 1
+)
+
+# Shared actions for live and installer-generated GRUB menus. Only the hint
+# text is changed in the themes; all geometry, artwork and timeout styling stay
+# identical to the supplied theme files.
+create_grub_navigation() {
+    local GRUB_DIR="${WORK_DIR}/image/${LIVEKITNAME}/boot/grub"
+    local THEME_SOURCE="${BUILD_SCRIPTS_DIR}/bootfiles/boot/grub/minios-theme"
+    local LANG_CODE PO_FILE TRANSLATIONS_FILE HINT THEME MODE
+    local MAIN_HINT='[Enter] Select  [F1] Help  [F2] Language  [E] Edit  [C] Console'
+    local LANGUAGE_HINT='[Enter] Apply language  [Esc] Back without changes'
+
+    mkdir -p "${GRUB_DIR}/minios-theme"
+    for LANG_CODE in en_US ru_RU de_DE es_ES fr_FR id_ID it_IT pt_BR pt_PT; do
+        PO_FILE="${BUILD_SCRIPTS_DIR}/bootfiles/boot/grub/po/${LANG_CODE}.po"
+        TRANSLATIONS_FILE="$(parse_po_file "${PO_FILE}")" || TRANSLATIONS_FILE=""
+        THEME="${THEME_SOURCE}/theme_${LANG_CODE}.txt"
+        [ -f "${THEME}" ] || THEME="${THEME_SOURCE}/theme.txt"
+        for MODE in theme languages; do
+            HINT="${MAIN_HINT}"
+            [ "${MODE}" != languages ] || HINT="${LANGUAGE_HINT}"
+            HINT="$(get_translation "${TRANSLATIONS_FILE}" "${HINT}")"
+            GRUB_HINT="${HINT}" awk '
+                /^[[:space:]]*text = "\[/ {
+                    hint = ENVIRON["GRUB_HINT"]
+                    gsub(/"/, "\\\"", hint)
+                    print "    text = \"" hint "\""
+                    next
+                }
+                { print }
+            ' "${THEME}" >"${GRUB_DIR}/minios-theme/${MODE}_${LANG_CODE}.txt"
+        done
+        [ -z "${TRANSLATIONS_FILE}" ] || rm -f "${TRANSLATIONS_FILE}"
+    done
+    cp "${GRUB_DIR}/minios-theme/theme_en_US.txt" "${GRUB_DIR}/minios-theme/theme.txt"
+
+    cat <<EOF >"${GRUB_DIR}/navigation.cfg"
+insmod gettext
+insmod regexp
+set localedir=/${LIVEKITNAME}/boot/grub/locale
+if [ -z "\$lang" ]; then
+    # Older installers localize the template by selecting a translated theme.
+    set lang=en_US
+    if regexp --set=1:minios_theme_lang '/theme_([a-z][a-z]_[A-Z][A-Z])[.]txt$' "\$theme"; then
+        set lang="\$minios_theme_lang"
+    fi
+fi
+export lang
+set language_label=\$"Choose Language"
+set help_label=\$"Help"
+
+# Stock GRUB has no non-selectable separators; this entry is a no-op.
+menuentry " " --id minios-separator {
+    true
+}
+
+menuentry "\$language_label" --class locale --hotkey=f2 --id minios-language {
+    set minios_interactive=1
+    export minios_interactive
+    set timeout=-1
+    configfile /${LIVEKITNAME}/boot/grub/languages.cfg
+}
+
+menuentry "\$help_label" --class help --hotkey=f1 --id minios-help {
+    set minios_interactive=1
+    export minios_interactive
+    set timeout=-1
+    clear
+    set pager=1
+    echo \$"MiniOS boot modes"
+    echo
+    echo \$"Start MiniOS"
+    echo \$"Resume the last saved session, if available. Recommended for normal use."
+    echo
+    echo \$"Start a new session"
+    echo \$"Set up a new saved session. Existing sessions are kept."
+    echo
+    echo \$"Choose a saved session"
+    echo \$"Choose which saved session to restore during startup."
+    echo
+    echo \$"Start without saving"
+    echo \$"Start clean, without restoring a session or saving changes."
+    echo
+    echo \$"Run from RAM"
+    echo \$"Copy the system to RAM before starting. Needs extra RAM and startup time."
+    echo
+    echo \$"A saved session keeps your settings and files between restarts."
+    echo \$"Saving requires writable storage."
+    echo \$"[F2] changes the menu and system language, keyboard and time zone defaults."
+    echo \$"[E] edits boot parameters; [C] opens the GRUB command line."
+    echo
+    echo \$"Press [Esc] to return to the boot menu."
+    # Signed GRUB embeds sleep, but not read. Loading read.mod is forbidden
+    # under Secure Boot. Keep the help open until Esc, without a boot timeout.
+    while sleep --interruptible 3600; do
+        true
+    done
+    set pager=0
+}
+EOF
 }
 
 build_initrd() {
@@ -3252,7 +3608,7 @@ build_efi_images() {
     efi_image_fits "${EFI_IMAGE}" "${EFI_SOURCE}" "${LOW}" || return 1
     # ISO files occupy 2048-byte blocks. Keep the FAT filesystem minimal, then
     # pad its carrier so hybrid partition tables cover the complete image.
-    truncate -s "$(( (LOW + 3) / 4 * 4 * 512 ))" "${EFI_IMAGE}" || return 1
+    truncate -s "$(((LOW + 3) / 4 * 4 * 512))" "${EFI_IMAGE}" || return 1
 
     {
         printf '{\n  "format": 1,\n  "layout": "dual-architecture-esp",\n  "architectures": {'
@@ -3563,7 +3919,7 @@ generate_localized_grub_config() {
     local LOCALE_UTF="${LANG_CODE}.UTF-8"
     local EXTRA_PARAMS=""
 
-    # Map language codes to timezone and keyboard settings (based on grub.multilang.cfg)
+    # Map language codes to timezone and keyboard settings (based on languages.cfg)
     case "$LANG_CODE" in
     en_US)
         # No extra params for English
@@ -3601,6 +3957,11 @@ generate_localized_grub_config() {
         LOCALIZED_CONTENT=$(echo "$LOCALIZED_CONTENT" | sed -E "s|(linux .*/vmlinuz[^ ]* .*)|\1 locales=${LOCALE_UTF}|g")
     fi
 
+    # Also localize the shared navigation actions and help on installed media.
+    LOCALIZED_CONTENT="set lang=${LANG_CODE}
+export lang
+${LOCALIZED_CONTENT}"
+
     # Write localized config
     echo "$LOCALIZED_CONTENT" >"$OUTPUT_FILE"
 
@@ -3612,6 +3973,7 @@ generate_localized_grub_config() {
 build_boot() {
     current_process
 
+    validate_cached_module_dpkg_status boot || return 1
     validate_kernel_lock || exit 1
 
     [[ "${CONTAINER,,}" == "true" ]] && export SKIP_SETUP_HOST="false" && ensure_host_prerequisites
@@ -3875,6 +4237,7 @@ build_iso() {
         error "Missing ${WORK_DIR}/image/${LIVEKITNAME}/config.conf. Run build-config before build-iso."
         exit 1
     fi
+    validate_cached_module_dpkg_status iso || return 1
 
     cd "${WORK_DIR}/image" || exit 1
     mkdir -p "${ISO_DIR}"
@@ -4114,6 +4477,268 @@ remove_broken_links() {
     find "${1}" -type l -exec test ! -e {} \; -exec rm -f -- {} +
 }
 
+# Shared desktop build functions. /minioslib is staged fresh by the builder
+# and removed during cleanup; these functions are not runtime session helpers.
+minios_desktop_dconf_profile() {
+    mkdir -p /etc/dconf/profile /etc/dconf/db/minios.d
+    # Factory defaults are an image snapshot, not a live system policy database.
+    # system-db subscribes to the system bus and blocks early gsettings writes
+    # before basic.target. file-db keeps the same defaults without that watch.
+    # User overrides remain writable and notify through the private session bus.
+    cat >/etc/dconf/profile/user <<'EOF'
+user-db:user
+file-db:/etc/dconf/db/minios
+EOF
+}
+
+minios_desktop_install_packages() {
+    local script_dir=$1
+    # Scope the policy to this installation; later modules keep their own policy.
+    local policy=/etc/apt/apt.conf.d/99minios-desktop-build
+    printf '%s\n' 'APT::Install-Recommends "false";' 'APT::Install-Suggests "false";' >"$policy"
+    trap 'rm -f /etc/apt/apt.conf.d/99minios-desktop-build' EXIT
+    printf '%s\n' 'samba-common samba-common/dhcp boolean false' | debconf-set-selections
+    /condinapt -l "$script_dir/packages.list" -c "$script_dir/minios_build.conf" -m "$script_dir/condinapt.map"
+    rm -f "$policy"
+    trap - EXIT
+}
+
+minios_desktop_openbox_bind() {
+    local xml=$1 key=$2 command=$3
+    local keyboard='//*[local-name()="keyboard"]'
+    local binding="$keyboard/*[local-name()='keybind'][last()]"
+    xmlstarlet ed -L \
+        -d "$keyboard/*[local-name()='keybind'][@key='$key']" \
+        -s "$keyboard" -t elem -n keybind -v '' \
+        -i "$binding" -t attr -n key -v "$key" \
+        -s "$binding" -t elem -n action -v '' \
+        -i "$binding/*[local-name()='action']" -t attr -n name -v Execute \
+        -s "$binding/*[local-name()='action']" -t elem -n command -v "$command" "$xml"
+}
+
+minios_desktop_openbox_defaults() {
+    local desktop=$1 terminal=$2 file_manager=$3 runner=$4 logout=$5
+    local xml="/etc/skel/.config/openbox/${desktop}-rc.xml"
+    local resources="/usr/share/themes/$MINIOS_THEME/openbox-3"
+    mkdir -p /etc/skel/.config/openbox "$resources"
+    # Reuse the MiniOS Greybird Openbox artwork previously carried by LXQt.
+    if [ ! /usr/share/themes/Greybird/openbox-3/themerc -ef "$resources/themerc" ]; then
+        cp -a /usr/share/themes/Greybird/openbox-3/. "$resources/"
+    fi
+    if [ "$PACKAGE_VARIANT" = ultra ]; then
+        sed -i -e 's/#DEDEDE/#303235/g' -e 's/#404040/#EEEEEE/g' \
+            -e 's/#2F2F2F/#EEEEEE/g' -e 's/#3E84CE/#4A90D9/g' "$resources/themerc"
+    fi
+    # Keep native mouse/window-management bindings, then set MiniOS defaults.
+    cp /etc/xdg/openbox/rc.xml "$xml"
+    xmlstarlet ed -L -N ob=http://openbox.org/3.4/rc \
+        -u '/ob:openbox_config/ob:theme/ob:name' -v "$MINIOS_THEME" \
+        -u '//ob:font/ob:name' -v Inter -u '//ob:font/ob:size' -v 9 \
+        -u '/ob:openbox_config/ob:desktops/ob:number' -v 1 \
+        -u '/ob:openbox_config/ob:theme/ob:titleLayout' -v LIMC \
+        -u '/ob:openbox_config/ob:theme/ob:animateIconify' -v no "$xml"
+    minios_desktop_openbox_bind "$xml" C-A-t "$terminal"
+    minios_desktop_openbox_bind "$xml" W-e "$file_manager"
+    minios_desktop_openbox_bind "$xml" A-F2 "$runner"
+    minios_desktop_openbox_bind "$xml" C-A-l 'light-locker-command -l'
+    minios_desktop_openbox_bind "$xml" C-A-Delete "$logout"
+    cat >/etc/skel/.gtkrc-2.0 <<EOF
+gtk-theme-name="$MINIOS_THEME"
+gtk-icon-theme-name="$MINIOS_ICON_THEME"
+gtk-font-name="Inter 9"
+gtk-cursor-theme-name="Breeze_Light"
+gtk-cursor-theme-size=24
+EOF
+    mkdir -p /etc/skel/.config/minios /etc/skel/.config/autostart
+    local layouts=us
+    if [ "$LOCALE" != en_US ] && [ "$LOCALE" != C ] && [ -n "$LAYOUTID" ] && [ "$LAYOUTID" != us ]; then
+        layouts="us,$LAYOUTID"
+    fi
+    printf 'MINIOS_XKB_LAYOUTS=%s\n' "$layouts" >/etc/skel/.config/minios/keyboard.conf
+    cat >/etc/skel/.config/autostart/minios-keyboard.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Keyboard Layout
+Exec=/usr/bin/minios-desktop-keyboard
+TryExec=/usr/bin/setxkbmap
+OnlyShowIn=LXQt;
+NoDisplay=true
+StartupNotify=false
+EOF
+    chmod +x /usr/bin/minios-desktop-keyboard
+}
+
+minios_desktop_remove_optional() {
+    local package line removed
+    local -a installed=()
+    for package in "$@"; do
+        if pkg_is_installed "$package"; then
+            installed+=("$package")
+        fi
+    done
+    [ "${#installed[@]}" -gt 0 ] || return 0
+
+    # Do not remove a desktop dependency when a distribution changes its packaging.
+    local simulation
+    simulation=$(LC_ALL=C apt-get -s purge "${installed[@]}")
+    while IFS= read -r line; do
+        case "$line" in
+        'Remv '* | 'Purg '*)
+            read -r _ removed _ <<<"$line"
+            removed=${removed%%:*}
+            for package in "${installed[@]}"; do
+                [ "$removed" != "$package" ] || break
+            done
+            if [ "$removed" != "$package" ]; then
+                printf 'Refusing to remove desktop dependency: %s\n' "$removed" >&2
+                return 1
+            fi
+            ;;
+        esac
+    done <<<"$simulation"
+    apt-get -y purge "${installed[@]}"
+}
+
+minios_desktop_defaults() {
+    local desktop=$1 terminal=$2 file_manager=$3 editor=$4
+    case "$PACKAGE_VARIANT" in
+    minimum | standard | toolbox | ultra) ;;
+    *) printf 'Unsupported desktop edition: %s\n' "$PACKAGE_VARIANT" >&2; return 1 ;;
+    esac
+    MINIOS_WALLPAPER="/usr/share/backgrounds/minios6-${PACKAGE_VARIANT}.jpg"
+    MINIOS_THEME=Greybird-MiniOS
+    MINIOS_ICON_THEME=elementary-minios-dark
+    if [ "$PACKAGE_VARIANT" = ultra ]; then
+        MINIOS_THEME=Greybird-MiniOS-dark
+    fi
+    # Artwork packages own these files. Do not seed another copy of the collection.
+    test -f "$MINIOS_WALLPAPER"
+    test -f /usr/share/minios/minios6-background.png
+    if [ ! -d "/usr/share/themes/$MINIOS_THEME" ]; then
+        MINIOS_THEME=Greybird
+    fi
+    test -d "/usr/share/icons/$MINIOS_ICON_THEME"
+
+    local directory wallpaper owner
+    for directory in /usr/share/backgrounds /usr/share/wallpapers /usr/share/gnome-background-properties; do
+        [ -d "$directory" ] || continue
+        while IFS= read -r -d '' wallpaper; do
+            owner=$(dpkg-query -S "$wallpaper" 2>/dev/null || true)
+            case "$owner" in
+            '' | minios*) continue ;;
+            esac
+            rm -f -- "$wallpaper"
+        done < <(find "$directory" -mindepth 1 \( -type f -o -type l \) -print0)
+    done
+
+    mkdir -p /etc/skel/.config/gtk-3.0 /etc/skel/.config/gtk-4.0 /etc/skel/.config/doublecmd
+    cat >/etc/skel/.config/gtk-3.0/settings.ini <<EOF
+[Settings]
+gtk-theme-name=$MINIOS_THEME
+gtk-icon-theme-name=$MINIOS_ICON_THEME
+gtk-font-name=Inter 9
+gtk-cursor-theme-name=Breeze_Light
+gtk-cursor-theme-size=24
+gtk-application-prefer-dark-theme=$([ "$PACKAGE_VARIANT" = ultra ] && echo 1 || echo 0)
+EOF
+    # GTK 4/libadwaita keeps its native widget theme; fonts/icons/cursors are shared.
+    cat >/etc/skel/.config/gtk-4.0/settings.ini <<EOF
+[Settings]
+gtk-icon-theme-name=$MINIOS_ICON_THEME
+gtk-font-name=Inter 9
+gtk-cursor-theme-name=Breeze_Light
+gtk-cursor-theme-size=24
+EOF
+    cat >/etc/skel/.config/doublecmd/doublecmd.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<doublecmd ConfigVersion="10">
+  <Language><POFileName>doublecmd.en.po</POFileName></Language>
+</doublecmd>
+EOF
+    cat >/etc/skel/.config/user-dirs.dirs <<'EOF'
+XDG_DESKTOP_DIR="$HOME/Desktop"
+XDG_DOCUMENTS_DIR="$HOME/Documents"
+XDG_DOWNLOAD_DIR="$HOME/Downloads"
+XDG_MUSIC_DIR="$HOME/Music"
+XDG_PICTURES_DIR="$HOME/Pictures"
+XDG_PUBLICSHARE_DIR="$HOME/Public"
+XDG_TEMPLATES_DIR="$HOME/Templates"
+XDG_VIDEOS_DIR="$HOME/Videos"
+EOF
+    mkdir -p /etc/skel/.config/uGet
+    cat >/etc/skel/.config/uGet/Setting.json <<'EOF'
+{"Window":{"Banner":false},"UserInterface":{"CloseToTray":true}}
+EOF
+    cat >/etc/skel/.config/mimeapps.list <<EOF
+[Default Applications]
+inode/directory=$file_manager;
+text/plain=$editor;
+x-scheme-handler/http=firefox-esr.desktop;
+x-scheme-handler/https=firefox-esr.desktop;
+text/html=firefox-esr.desktop;
+x-scheme-handler/rdp=org.remmina.Remmina.desktop;
+x-scheme-handler/spice=org.remmina.Remmina.desktop;
+x-scheme-handler/vnc=org.remmina.Remmina.desktop;
+x-scheme-handler/remmina=org.remmina.Remmina.desktop;
+application/x-remmina=org.remmina.Remmina.desktop;
+EOF
+    if [ "$DISTRIBUTION" = bionic ]; then
+        sed -i 's/firefox-esr.desktop/firefox.desktop/g' /etc/skel/.config/mimeapps.list
+    fi
+    update-alternatives --set x-terminal-emulator "$terminal"
+    rm -f /usr/share/applications/yad-icon-browser.desktop
+
+    mkdir -p /etc/xdg/menus/applications-merged /usr/share/desktop-directories
+    cat >/usr/share/desktop-directories/minios.directory <<'EOF'
+[Desktop Entry]
+Type=Directory
+Name=MiniOS
+Icon=/usr/share/pixmaps/MiniOS-white.svg
+EOF
+    cat >/etc/xdg/menus/applications-merged/minios.menu <<'EOF'
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN" "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">
+<Menu>
+  <Name>Applications</Name>
+  <Menu>
+    <Name>MiniOS</Name>
+    <Directory>minios.directory</Directory>
+    <Include><Category>X-MiniOS</Category></Include>
+  </Menu>
+</Menu>
+EOF
+
+    if pkg_is_installed lightdm; then
+        mkdir -p /etc/lightdm/lightdm.conf.d
+        cat >/etc/lightdm/lightdm.conf.d/60-minios-desktop.conf <<EOF
+[Seat:*]
+user-session=minios-$desktop
+autologin-session=minios-$desktop
+greeter-session=lightdm-gtk-greeter
+EOF
+        cat >/etc/lightdm/lightdm-gtk-greeter.conf <<EOF
+[greeter]
+background=/usr/share/minios/minios6-background.png
+theme-name=$MINIOS_THEME
+icon-theme-name=elementary-minios
+font-name=Inter 9
+default-user-image=/usr/share/icons/elementary-minios/status/128/avatar-default.svg
+indicators=~host;~spacer;~clock;~spacer;~session;~a11y;~power
+EOF
+    fi
+
+    # Match XFCE's Ubuntu language-pack pruning without cutting English support.
+    if [ "$DISTRIBUTION_PROFILE" = ubuntu ] && [ "$MULTILINGUAL" = false ] && [ "$KEEP_LOCALES" = false ]; then
+        if [ -d /var/lib/locales/supported.d ]; then
+            local locale_file locale_code=${LOCALE%%.*}
+            for locale_file in /var/lib/locales/supported.d/*; do
+                [ -f "$locale_file" ] || continue
+                sed -i -E "/^(${locale_code}|en_US)\.UTF-8/!d" "$locale_file"
+            done
+            locale-gen
+        fi
+    fi
+}
+
 get_base_path() {
     local BASE_PATH=""
     if [ "${1}" == "core" ]; then
@@ -4125,6 +4750,19 @@ get_base_path() {
         exit 1
     fi
     echo "${BASE_PATH}"
+}
+
+# Remove generated APT metadata, keeping downloaded package archives.
+apt_cache_cleanup() {
+    local BASE_PATH="${1:?}"
+    BASE_PATH="${BASE_PATH%/}"
+
+    rm -f "${BASE_PATH}/var/cache/apt/"*.bin \
+        "${BASE_PATH}/var/lib/apt/lists/"*Packages* \
+        "${BASE_PATH}/var/lib/apt/lists/"*Sources* \
+        "${BASE_PATH}/var/lib/apt/lists/"*Translation* \
+        "${BASE_PATH}/var/lib/apt/lists/"*Release* \
+        "${BASE_PATH}/var/lib/apt/lists/deb."*
 }
 
 # Performs cleanup within the chroot environment
@@ -4188,20 +4826,12 @@ chroot_cleanup() {
     #if [ "${USE_APT_CACHE_REPO}" = "true" ]; then
     rm -f "${BASE_PATH}/etc/apt/apt.conf.d/99ignore-localcache" 2>/dev/null
     #fi
-    rm -f "${BASE_PATH}/var/cache/apt/"*.bin 2>/dev/null
-    rm -f "${BASE_PATH}/var/lib/apt/lists/"*Packages 2>/dev/null
-    rm -f "${BASE_PATH}/var/lib/apt/lists/"*Translation* 2>/dev/null
-    rm -f "${BASE_PATH}/var/lib/apt/lists/"*InRelease 2>/dev/null
-    rm -f "${BASE_PATH}/var/lib/apt/lists/deb."* 2>/dev/null
+    apt_cache_cleanup "${BASE_PATH:-/}" 2>/dev/null
     rm -f "${BASE_PATH}/var/lib/apt/extended_states" 2>/dev/null
     rm -f "${BASE_PATH}/var/lib/dpkg/"*-old 2>/dev/null
 
     # Remove all files in /var/log/, except for xrdp.log
     find "${BASE_PATH}/var/log/" -type f ! -name "xrdp.log" -exec rm -f {} \; 2>/dev/null
-
-    if [ "${REMOVE_DPKG_DB}" = "true" ]; then
-        rm -rf "${BASE_PATH}/var/lib/dpkg" 2>/dev/null
-    fi
 
     if [ "${REMOVE_LARGE_ICONS}" = "true" ]; then
         if [ -d "${BASE_PATH}/usr/share/icons" ]; then
@@ -4384,6 +5014,243 @@ install_core_packages() {
 
 # ===================== MODULES FUNCTIONS =========================
 
+require_host_dpkg_state() {
+    local arch records version filename installed latest= download= required=12.0.2
+    local repo=https://deb.minios.dev/debian
+    arch=$(dpkg --print-architecture) || return 1
+    # Read the small public index directly: the host's cached APT lists may
+    # be stale or not include MiniOS. This check never changes host APT state.
+    records=$(set -o pipefail
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 40 \
+            "$repo/dists/generic/main/binary-$arch/Packages.gz" |
+            gzip -dc | awk -v RS='' -F '\n' '{
+                pkg = version = file = ""
+                for (i=1; i<=NF; i++) {
+                    if ($i ~ /^Package: /) pkg = substr($i,10)
+                    if ($i ~ /^Version: /) version = substr($i,10)
+                    if ($i ~ /^Filename: /) file = substr($i,11)
+                }
+                if (pkg == "minios-dpkg-state" && version != "") print version, file
+            }'
+    ) || { error "Cannot check the current minios-dpkg-state version in the MiniOS generic repository ($arch)."; return 1; }
+    while read -r version filename; do
+        if [[ -n $version ]] && { [[ -z $latest ]] || dpkg --compare-versions "$version" gt "$latest"; }; then
+            latest=$version
+            download=$filename
+        fi
+    done <<<"$records"
+    if [[ -z $latest ]]; then
+        error "No minios-dpkg-state package found in the MiniOS generic repository for $arch."
+        return 1
+    fi
+    if dpkg --compare-versions "$latest" gt "$required"; then required=$latest; fi
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "minios-dpkg-state:$arch" 2>/dev/null) || installed=
+    if [[ $installed == installed\ * && -x /usr/bin/minios-dpkg-state ]] &&
+       dpkg --compare-versions "${installed#installed }" ge "$required"; then return 0; fi
+    error "Host requires minios-dpkg-state >= $required ($arch); installed: ${installed:-none}; repository: $latest."
+    if dpkg --compare-versions "$latest" ge "$required"; then
+        if [[ $download == pool/*.deb ]]; then
+            error "Download: $repo/$download"
+            error "From the download directory, run: sudo apt install ./${download##*/}"
+        else
+            error "Enable the MiniOS generic repository on the host, then run: sudo apt update && sudo apt install minios-dpkg-state"
+        fi
+    else
+        error "Install a compatible local minios-dpkg-state .deb manually or wait for its publication."
+    fi
+    return 1
+}
+
+minios_module_dpkg_state() {
+    /usr/bin/minios-dpkg-state "$@"
+}
+
+module_dpkg_inventory_key() {
+    # Bind build-only state to the exact local artifact and export settings.
+    local POLICY="" ID
+    if [ "${REMOVE_DPKG_DB:-false}" = false ]; then
+        POLICY="${BUILD_MODULE_FILTER_POLICY:-}"
+    fi
+    ID=$(stat -Lc "%d:%i:%s:%y" -- "$1") || return 1
+    printf '%s:%s:%s %s\n' "${DECOMPOSE_DPKG_STATUS}" "${REMOVE_DPKG_DB:-false}" "${POLICY}" "${ID}"
+}
+
+store_build_dpkg_inventory() {
+    local SOURCE="$1" MODULE_PATH="$2"
+    local STORE="${WORK_DIR}/dpkg-inventory"
+    local INVENTORY="${STORE}/${MODULE_PATH##*/}" TEMP
+    mkdir -p "${STORE}" || return 1
+    TEMP=$(mktemp -d "${STORE}/.inventory.XXXXXX") || return 1
+    if [ -n "${SOURCE}" ] && [ -d "${SOURCE}/var/lib/dpkg" ]; then
+        if ! mkdir -p "${TEMP}/var/lib" ||
+            ! cp -a "${SOURCE}/var/lib/dpkg" "${TEMP}/var/lib/"; then
+            rm -rf -- "${TEMP}"
+            return 1
+        fi
+    fi
+    if ! module_dpkg_inventory_key "${MODULE_PATH}" >"${TEMP}/module" ||
+        { [[ -e "${INVENTORY}" || -L "${INVENTORY}" ]] && ! rm -rf -- "${INVENTORY}"; } ||
+        ! mv -T -- "${TEMP}" "${INVENTORY}"; then
+        rm -rf -- "${TEMP}"
+        return 1
+    fi
+}
+
+require_build_dpkg_inventory() {
+    local MODULE_PATH="$1" EXPECTED
+    local METADATA="${WORK_DIR}/dpkg-inventory/${MODULE_PATH##*/}/module"
+    EXPECTED=$(module_dpkg_inventory_key "${MODULE_PATH}") || return 1
+    if ! [ -f "${METADATA}" ] || [ "$(<"${METADATA}")" != "${EXPECTED}" ]; then
+        error "Missing or incompatible build dpkg inventory for ${MODULE_PATH}; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+        return 1
+    fi
+}
+
+set_module_dpkg_export_options() {
+    local SOURCE="$1" CUMULATIVE="$2"
+    if [ "${REMOVE_DPKG_DB:-false}" = true ]; then
+        DPKG_EXPORT_OPTIONS=(-wildcards -e var/lib/dpkg)
+    elif [ "${DECOMPOSE_DPKG_STATUS}" = false ] && [ "${CUMULATIVE}" = true ] &&
+        [ -f "${SOURCE}/var/lib/dpkg/status" ]; then
+        DPKG_EXPORT_OPTIONS=(-p "${LEGACY_DPKG_MARKER} f 0644 0 0 echo ${LEGACY_DPKG_MARKER_VALUE}")
+    else
+        # A build payload may have copied a marker from a lower layer.
+        DPKG_EXPORT_OPTIONS=(-wildcards -e "${LEGACY_DPKG_MARKER}")
+    fi
+}
+
+record_module_dpkg_build_state() {
+    local SOURCE="$1" MODULE_PATH="$2" CUMULATIVE="$3"
+    if [ "${REMOVE_DPKG_DB:-false}" = true ]; then
+        store_build_dpkg_inventory "${SOURCE}" "${MODULE_PATH}"
+    elif [ "${DECOMPOSE_DPKG_STATUS}" = false ] && [ "${CUMULATIVE}" = false ] &&
+        [ -f "${SOURCE}/var/lib/dpkg/status" ]; then
+        # Record intentional independence privately. An older unmarked cached
+        # system layer is otherwise indistinguishable from a cumulative one.
+        store_build_dpkg_inventory "" "${MODULE_PATH}"
+    fi
+}
+
+is_environment_module_artifact() {
+    [ -n "${BUILD_SCRIPTS_DIR:-}" ] && [ -n "${DESKTOP_ENVIRONMENT:-}" ] || return 1
+    local ARTIFACT="${1##*/}" ENTRY KEY
+    for ENTRY in "${BUILD_SCRIPTS_DIR}/environments/${DESKTOP_ENVIRONMENT}"/*; do
+        [ -d "${ENTRY}" ] || continue
+        KEY="${ENTRY##*/}"
+        KEY="${KEY#*-}"
+        case "${ARTIFACT}" in
+            [0-9][0-9]-"${KEY}"."${BEXT}" | [0-9][0-9]-"${KEY}"-*."${BEXT}") return 0 ;;
+        esac
+    done
+    return 1
+}
+
+validate_cached_module_dpkg_status() (
+    local MODULE_PATH EXPECTED_PATH INCOMPATIBLE_PATH STATUS_PATHS
+    local IMAGE="${WORK_DIR}/image/${LIVEKITNAME}"
+    local CORE_MODULE="${IMAGE}/00-core-${DISTRIBUTION_ARCH}.${BEXT}"
+    local INDEPENDENT_SYSTEM_MODULE=""
+    shopt -s nullglob
+    local -a MODULES=("${IMAGE}"/*."${BEXT}")
+
+    if [[ "${1:-}" = boot || "${1:-}" = iso ]]; then
+        # Both initramfs builders also load modules/ recursively, including
+        # hidden paths and symlinks. Persistence under changes/ is separate.
+        shopt -s globstar dotglob
+        MODULES+=("${IMAGE}"/modules/**/*."${BEXT}")
+    fi
+    if [ "${DECOMPOSE_DPKG_STATUS}" = true ]; then
+        INCOMPATIBLE_PATH=var/lib/dpkg/status
+        EXPECTED_PATH=var/lib/dpkg/status.d
+    else
+        INCOMPATIBLE_PATH=var/lib/dpkg/status.d
+        EXPECTED_PATH=var/lib/dpkg/status
+    fi
+
+    # Check the artifacts themselves so earlier builds without a format stamp
+    # are covered. Modules with no database can be used in either mode.
+    for MODULE_PATH in "${MODULES[@]}"; do
+        [[ -f "${MODULE_PATH}" || -L "${MODULE_PATH}" ]] || continue
+        local -a INSPECT_PATHS=("${INCOMPATIBLE_PATH}" "${EXPECTED_PATH}" "${LEGACY_DPKG_MARKER}")
+        local STRIPPED=false
+        if [ "${REMOVE_DPKG_DB:-false}" = true ] && [ "${MODULE_PATH%/*}" = "${IMAGE}" ]; then
+            INSPECT_PATHS=(var/lib/dpkg)
+            STRIPPED=true
+        fi
+        STATUS_PATHS=$(unsquashfs -ls "${MODULE_PATH}" "${INSPECT_PATHS[@]}") || {
+            error "Cannot inspect the dpkg database in ${MODULE_PATH}."
+            return 1
+        }
+        if grep -Fxq "squashfs-root/${INCOMPATIBLE_PATH}" <<<"${STATUS_PATHS}"; then
+            error "The dpkg database in ${MODULE_PATH} is incompatible with DECOMPOSE_DPKG_STATUS=${DECOMPOSE_DPKG_STATUS}; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+            return 1
+        fi
+        if [ "${STRIPPED}" = true ]; then
+            if grep -Fxq squashfs-root/var/lib/dpkg <<<"${STATUS_PATHS}"; then
+                error "The dpkg database in ${MODULE_PATH} is incompatible with REMOVE_DPKG_DB=true; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+                return 1
+            fi
+            if [ "${1:-}" != iso ]; then
+                require_build_dpkg_inventory "${MODULE_PATH}" || return 1
+            fi
+        elif [ "${MODULE_PATH}" = "${CORE_MODULE}" ] &&
+            ! grep -Fxq "squashfs-root/${EXPECTED_PATH}" <<<"${STATUS_PATHS}"; then
+            error "The core module has no dpkg database; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+            return 1
+        fi
+        local SYSTEM_MODULE=false
+        if [ "${DECOMPOSE_DPKG_STATUS}" = false ] && [ "${MODULE_PATH%/*}" = "${IMAGE}" ] &&
+            { [ "${MODULE_PATH}" = "${CORE_MODULE}" ] || is_environment_module_artifact "${MODULE_PATH}"; }; then
+            SYSTEM_MODULE=true
+        fi
+        if grep -Fxq "squashfs-root/${LEGACY_DPKG_MARKER}" <<<"${STATUS_PATHS}"; then
+            if [ "${DECOMPOSE_DPKG_STATUS}" != false ] ||
+                ! grep -Fxq "squashfs-root/${EXPECTED_PATH}" <<<"${STATUS_PATHS}" ||
+                ! unsquashfs -cat "${MODULE_PATH}" "${LEGACY_DPKG_MARKER}" |
+                    cmp -s - <(printf '%s\n' "${LEGACY_DPKG_MARKER_VALUE}"); then
+                error "Invalid cumulative dpkg status marker in ${MODULE_PATH}; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+                return 1
+            fi
+            if [ "${SYSTEM_MODULE}" = true ] && [ -n "${INDEPENDENT_SYSTEM_MODULE}" ]; then
+                error "Cumulative module ${MODULE_PATH} follows independent system module ${INDEPENDENT_SYSTEM_MODULE}; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+                return 1
+            fi
+        elif [ "${DECOMPOSE_DPKG_STATUS}" = false ] && [ "${STRIPPED}" = false ]; then
+            if [ "${MODULE_PATH}" = "${CORE_MODULE}" ]; then
+                error "The legacy core has no cumulative dpkg status marker; rebuild the complete module chain (./minios-live -) or use a different BUILD_DIR."
+                return 1
+            fi
+            if [ "${SYSTEM_MODULE}" = true ] &&
+                grep -Fxq "squashfs-root/${EXPECTED_PATH}" <<<"${STATUS_PATHS}"; then
+                require_build_dpkg_inventory "${MODULE_PATH}" || return 1
+                INDEPENDENT_SYSTEM_MODULE="${MODULE_PATH}"
+            fi
+        fi
+    done
+)
+
+# The marked chain is authoritative only when every preceding package layer
+# was included and itself represents a cumulative snapshot.
+legacy_module_has_complete_predecessors() {
+    [ "${DECOMPOSE_DPKG_STATUS}" = false ] &&
+        [ "${REMOVE_DPKG_DB:-false}" = false ] &&
+        [ "${FILTER_MODULES:-false}" = false ] &&
+        [[ "${MODULE}" = 0[0-9]-* && "${MODULE#*-}" != debug ]] || return 1
+
+    local PATHNAME BUNDLE
+    local CORE_BUNDLE="${OVERLAYS}/bundles/00-core-${DISTRIBUTION_ARCH}"
+    [[ ":${MODULES_LIST}:" == *":${CORE_BUNDLE}:"* ]] || return 1
+    [ -f "${CORE_BUNDLE}/var/lib/dpkg/status" ] || return 1
+    for PATHNAME in "${WORK_DIR}/image/${LIVEKITNAME}"/*."${BEXT}"; do
+        BUNDLE="${PATHNAME##*/}"
+        BUNDLE="${OVERLAYS}/bundles/${BUNDLE%."${BEXT}"}"
+        [ -f "${BUNDLE}/var/lib/dpkg/status" ] || continue
+        [[ ":${MODULES_LIST}:" == *":${BUNDLE}:"* ]] || return 1
+        [ ! -L "${BUNDLE}/${LEGACY_DPKG_MARKER}" ] &&
+            cmp -s "${BUNDLE}/${LEGACY_DPKG_MARKER}" <(printf '%s\n' "${LEGACY_DPKG_MARKER_VALUE}") || return 1
+    done
+}
+
 # This function filters and lists modules based on package variant and other conditions like filter modules configuration.
 filter_modules() {
     current_function
@@ -4459,8 +5326,32 @@ overlay_chroot_mount_fs() {
     filter_modules "${OVERLAYS}/bundles/"
     MODULES_LIST=${MODULES_LIST/%:/}
     toggle_shell_options e
+
+    if [ "${REMOVE_DPKG_DB:-false}" = true ]; then
+        local -a LOWERS
+        local LOWER MODULE_PATH INVENTORY
+        IFS=: read -r -a LOWERS <<<"${MODULES_LIST}"
+        MODULES_LIST=""
+        for LOWER in "${LOWERS[@]}"; do
+            MODULE_PATH="${WORK_DIR}/image/${LIVEKITNAME}/${LOWER##*/}.${BEXT}"
+            [ -f "${MODULE_PATH}" ] || continue
+            require_build_dpkg_inventory "${MODULE_PATH}" || return 1
+            INVENTORY="${WORK_DIR}/dpkg-inventory/${MODULE_PATH##*/}"
+            if [ -d "${INVENTORY}/var/lib/dpkg" ]; then
+                MODULES_LIST+="${INVENTORY}:"
+            fi
+            MODULES_LIST+="${LOWER}:"
+        done
+        MODULES_LIST=${MODULES_LIST%:}
+    fi
+
     mkdir -p "${OVERLAY[upper]}" "${OVERLAY[work]}" "${OVERLAY[merged]}"
     mount -t overlay overlay -o lowerdir="${MODULES_LIST}",upperdir="${OVERLAY[upper]}",workdir="${OVERLAY[work]}" "${OVERLAY[merged]}"
+
+    if [ "${DECOMPOSE_DPKG_STATUS}" = true ]; then
+        # Materialize the complete status before any package operation.
+        minios_module_dpkg_state prepare-lowers "${OVERLAY[merged]}" "${MODULES_LIST}" || return 1
+    fi
 
     setup_chroot_environment "${OVERLAY[merged]}"
 
@@ -4654,10 +5545,13 @@ build_modules() {
 
     # Initialize local variables for names, versions, and paths
     local VMLINUZNAME INITRFSNAME PACKAGE VERSION BUNDLE FILENAME KEEP_DIRS OVERLAY DIR
-    local MODULE_CHAIN_INVALIDATED=false MODULE_PRESENT
+    local MODULE_CHAIN_INVALIDATED=false MODULE_PRESENT CUMULATIVE
+    local -a DPKG_EXPORT_OPTIONS=()
 
     # If running inside a container, install host prerequisites first
     [[ "${CONTAINER,,}" == "true" ]] && export SKIP_SETUP_HOST="false" && ensure_host_prerequisites
+
+    validate_cached_module_dpkg_status || return 1
 
     # Keep incremental module rebuilds in sync with the current build scripts.
     copy_build_scripts
@@ -4709,6 +5603,10 @@ build_modules() {
 
             overlay_cleanup
             overlay_chroot_mount_fs
+            CUMULATIVE=false
+            if legacy_module_has_complete_predecessors; then
+                CUMULATIVE=true
+            fi
 
             if [[ "${MODULE}" == *"kernel"* ]]; then
                 rm -f "${WORK_DIR}/kernel.lock.pending"
@@ -4775,12 +5673,6 @@ build_modules() {
                         write_kernel_lock "${WORK_DIR}/kernel.lock.pending" \
                             "${KERNEL_PROVIDER}" "${KERNEL_SOURCE_SUITE}" \
                             "${KERNEL}" "${KERNEL_APT_ARCH}" || exit 1
-                    elif [ "${KERNEL_PROVIDER}" = minios ]; then
-                        # Retain compatibility with locally supplied MiniOS kernel
-                        # payloads that predate installer metadata generation.
-                        write_kernel_lock "${WORK_DIR}/kernel.lock.pending" \
-                            minios "${KERNEL_SOURCE_SUITE}" "${KERNEL}" \
-                            "${KERNEL_APT_ARCH}" || exit 1
                     else
                         error "Kernel package manifest is missing"
                         exit 1
@@ -4913,10 +5805,15 @@ build_modules() {
                 fi
 
                 information "Compression of ${YELLOW}${MODULE}${ENDCOLOR} module data is in progress ..."
+                if [ "${DECOMPOSE_DPKG_STATUS}" = true ]; then
+                    minios_module_dpkg_state pack "${OVERLAY[merged]}/squashfs-root" \
+                        "${OVERLAY[merged]}/var/lib/dpkg/.minios-build/status.base" || exit 1
+                fi
+                set_module_dpkg_export_options "${OVERLAY[merged]}/squashfs-root" "${CUMULATIVE}"
                 mksquashfs "${OVERLAY[merged]}/squashfs-root" \
                     "${OVERLAY[merged]}/${MODULE}.${BEXT}" \
                     -comp "${COMP_TYPE}" ${ADDITIONAL_COMP_OPTS} \
-                    -b 1024K -always-use-fragments -noappend -quiet -progress || {
+                    -b 1024K -always-use-fragments -noappend -quiet -progress "${DPKG_EXPORT_OPTIONS[@]}" || {
                     error "Failed to compress ${YELLOW}${MODULE}${ENDCOLOR} module data."
                     exit 1
                 }
@@ -5029,20 +5926,24 @@ build_modules() {
             # Copy built module to the target image directory
             if [ -f "${ENVIRONMENTS}/${MODULE}/build" ]; then
                 if [[ "${MODULE}" == *"kernel"* ]]; then
-                    rm -f -- "${WORK_DIR}/image/${LIVEKITNAME}/${MODULE}-${KERNEL}.${BEXT}.new"
+                    FILENAME="${MODULE}-${KERNEL}.${BEXT}"
+                    rm -f -- "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}.new"
                     cp "${OVERLAY[upper]}/${MODULE}.${BEXT}" \
-                        "${WORK_DIR}/image/${LIVEKITNAME}/${MODULE}-${KERNEL}.${BEXT}.new" || exit 1
-                    mv "${WORK_DIR}/image/${LIVEKITNAME}/${MODULE}-${KERNEL}.${BEXT}.new" \
-                        "${WORK_DIR}/image/${LIVEKITNAME}/${MODULE}-${KERNEL}.${BEXT}" || exit 1
+                        "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}.new" || exit 1
+                    mv "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}.new" \
+                        "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}" || exit 1
                     [ -f "${WORK_DIR}/kernel.lock.pending" ] || {
                         error "Kernel lock was not staged"
                         exit 1
                     }
                     mv "${WORK_DIR}/kernel.lock.pending" "${WORK_DIR}/kernel.lock" || exit 1
                 else
+                    FILENAME="${MODULE_NAME}-${DISTRIBUTION_ARCH}.${BEXT}"
                     cp "${OVERLAY[upper]}/${MODULE}.${BEXT}" \
-                        "${WORK_DIR}/image/${LIVEKITNAME}/${MODULE_NAME}-${DISTRIBUTION_ARCH}.${BEXT}"
+                        "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}"
                 fi
+                record_module_dpkg_build_state "${OVERLAY[merged]}/squashfs-root" \
+                    "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}" "${CUMULATIVE}" || exit 1
             fi
 
             # Deactivate Ubuntu Pro and clean up traces before compression
@@ -5058,6 +5959,10 @@ build_modules() {
             # Cleanup chroot for non-build modules
             if [ ! -f "${ENVIRONMENTS}/${MODULE}/build" ]; then
                 chroot_cleanup module
+                if [ "${DECOMPOSE_DPKG_STATUS}" = true ]; then
+                    # Upper is now unmounted; conversion cannot modify a live union.
+                    minios_module_dpkg_state pack "${OVERLAY[upper]}" || exit 1
+                fi
             fi
 
             mkmod_corefs "${OVERLAY[upper]}"
@@ -5072,12 +5977,15 @@ build_modules() {
                             FILENAME="${MODULE_NAME}-${DISTRIBUTION_ARCH}.${BEXT}"
                         fi
                         information "Compressing ${YELLOW}${MODULE}${ENDCOLOR} module data as ${CYAN}${FILENAME}${ENDCOLOR} ..."
+                        set_module_dpkg_export_options "${OVERLAY[upper]}" "${CUMULATIVE}"
                         mksquashfs ${COREFS} "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}" \
                             -comp "${COMP_TYPE}" ${ADDITIONAL_COMP_OPTS} \
-                            -b 1024K -always-use-fragments -noappend -quiet -progress || {
+                            -b 1024K -always-use-fragments -noappend -quiet -progress "${DPKG_EXPORT_OPTIONS[@]}" || {
                             error "Failed to compress ${YELLOW}${MODULE}${ENDCOLOR} module data."
                             exit 1
                         }
+                        record_module_dpkg_build_state "${OVERLAY[upper]}" \
+                            "${WORK_DIR}/image/${LIVEKITNAME}/${FILENAME}" "${CUMULATIVE}" || exit 1
                     else
                         warning "${MAGENTA}${OVERLAY[upper]}${ENDCOLOR} is empty. Nothing to do."
                     fi

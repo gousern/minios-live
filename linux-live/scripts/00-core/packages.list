@@ -4,8 +4,8 @@
 #apt-transport-https
 libterm-readline-gnu-perl
 minios-tools
-minios-image-compose
 minios-live-config
+!minios-dpkg-state +DECOMPOSE_DPKG_STATUS=true
 minios-live-config-systemd +is=systemd
 minios-live-config-sysvinit +is=sysvinit
 minios-live-config-doc
@@ -22,6 +22,12 @@ console-setup
 linux-base
 xz-utils
 network-manager
+# NetworkManager dispatcher: verified, per-network GitHub address fallback.
+python3
+curl
+ca-certificates
+iproute2
+util-linux
 netplan.io +d=jammy +d=noble +d=resolute
 dracut-core +ib=dracut
 
@@ -132,10 +138,15 @@ ipset -pv=minimum
 fuse3 -pv=minimum || fuse -pv=minimum
 libfuse2 -pv=minimum
 dynfilefs -pv=minimum -d=buster -d=beowulf -d=bullseye -d=chimaera
+dynblk -pv=minimum
 parted -pv=minimum
 7zip -pv=minimum
 whois -pv=minimum
 genisoimage -pv=minimum
+minios-image-compose -pv=minimum
+minios-deploy -pv=minimum
+minios-kernel -pv=minimum
+minios-session -pv=minimum
 
 # ========================================
 # == Toolbox Edition (and above)        ==
@@ -201,7 +212,7 @@ iozone3 +pv=toolbox +pv=ultra
 iperf3 +pv=toolbox +pv=ultra
 stress +pv=toolbox +pv=ultra
 sysbench +pv=toolbox +pv=ultra
-#extlinux +pv=toolbox +pv=ultra
+git +pv=toolbox +pv=ultra
 
 # ========================================
 # == Ultra Edition (Only)               ==

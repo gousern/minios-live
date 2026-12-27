@@ -12,7 +12,11 @@ setup() {
     make_mock resize2fs
     make_mock e2fsck
     make_mock truncate
+    # Never let unit tests issue a host-wide sync; production code still calls
+    # sync, but the test suite must keep I/O scoped to its private fixture.
+    make_mock sync
     make_mock @mount.dynfilefs 'while [ $# -gt 0 ]; do if [ "$1" = "-m" ]; then mkdir -p "$2"; : >"$2/virtual.dat"; fi; shift; done'
+    make_mock dynblk 'case "$1" in create|load) printf "%s\n" /dev/dynblk7 ;; limits) printf "max_capacity_mib: 67108864\n" ;; esac'
     make_mock cryptsetup
     make_mock losetup
     make_mock df 'printf "%s\n" "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 10000000 0 9000000 0% /"'
@@ -22,15 +26,31 @@ setup() {
     export MINIOS_BOOT_ID_FILE="$WORK/boot-id"
     export MINIOS_PROC_MOUNTS="$WORK/mounts"
     export MINIOS_CMDLINE_FILE="$WORK/cmdline"
+    export MINIOS_PERCH_ROOT="$WORK/perch"
+    export MINIOS_PERCH_ROOT_FILE="$WORK/perch_root"
+    export MINIOS_PERCH_STORE_FILE="$WORK/perch_store"
     export MINIOS_SYS_CLASS_BLOCK="$WORK/sys/class/block"
     export MINIOS_DEV_ROOT="$WORK/dev"
     export MINIOS_SYS_FS_AUFS="$WORK/sys/fs/aufs"
+    export MINIOS_EFIVARS_DIR="$WORK/efivars"
     export MINIOS_LIVEKIT_STATE_STAGE="$WORK/livekit-state-stage"
     export MINIOS_VENTOY_DIR="$WORK/ventoy"
+    export MINIOS_PROC_MEMINFO="$WORK/meminfo"
+    printf '%s\n' 'MemTotal:       4194304 kB' 'MemAvailable:   3145728 kB' 'SwapFree:       1048576 kB' >"$MINIOS_PROC_MEMINFO"
     printf '%s\n' '11111111-2222-3333-4444-555555555555' >"$MINIOS_BOOT_ID_FILE"
     : >"$MINIOS_PROC_MOUNTS"
     : >"$MINIOS_CMDLINE_FILE"
-    mkdir -p "$MINIOS_SYS_CLASS_BLOCK" "$MINIOS_DEV_ROOT" "$MINIOS_SYS_FS_AUFS"
+    mkdir -p "$MINIOS_SYS_CLASS_BLOCK" "$MINIOS_DEV_ROOT" "$MINIOS_SYS_FS_AUFS" "$MINIOS_EFIVARS_DIR"
+}
+
+set_secure_boot() {
+    local value=${1:-1}
+    printf '\007\000\000\000' >"$MINIOS_EFIVARS_DIR/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    if [ "$value" = 1 ]; then
+        printf '\001' >>"$MINIOS_EFIVARS_DIR/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    else
+        printf '\000' >>"$MINIOS_EFIVARS_DIR/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    fi
 }
 
 teardown() {
@@ -52,6 +72,7 @@ setup_dispatch() {
     TEST_MODE=$1
     TEST_FS=$2
     TEST_SIZE=${3:-64}
+    TEST_ENCRYPT=${4:-none}
     TEST_DATA="$WORK/$TEST_MODE-$TEST_FS/data"
     TEST_CHANGES="$WORK/$TEST_MODE-$TEST_FS/changes"
     TEST_CHANDIR="$TEST_DATA/changes"
@@ -64,6 +85,9 @@ setup_dispatch() {
         perchdir) printf '%s\n' new ;;
         perchmode) printf '%s\n' "$TEST_MODE" ;;
         perchsize) printf '%s\n' "$TEST_SIZE" ;;
+        perchreserve) printf '%s\n' "${TEST_RESERVE:-}" ;;
+        perchencrypt) printf '%s\n' "$TEST_ENCRYPT" ;;
+        perchcomp) printf '%s\n' none ;;
         *) return 0 ;;
         esac
     }
@@ -76,17 +100,176 @@ setup_dispatch() {
     perch_store_is_durable() { return 0; }
     perch_store_is_writable() { return 0; }
     perch_union_is_active() { return 0; }
+    dynblk_device_ready() { dynblk_device_valid "$1"; }
     restore_perch_session() {
         if [ "$TEST_MODE" = luks ] && [ "$5" = native ]; then
             printf 'restore:new:%s\n' "$5" >>"$MINIOS_TEST_LOG"
             mkdir -p "$TEST_CHANDIR/2"
-            printf '%s\n' '2 native true'
+            printf '%s\n' '2 native true none none'
         else
             printf 'restore:%s:%s\n' "$4" "$5" >>"$MINIOS_TEST_LOG"
             mkdir -p "$TEST_CHANDIR/1"
-            printf '%s %s %s\n' 1 "$TEST_MODE" true
+            if [ -f "$TEST_CHANDIR/session.conf" ]; then
+                printf '%s %s %s %s %s\n' 1 "$5" false "${7:-none}" "${8:-none}"
+            else
+                printf '%s %s %s %s %s\n' 1 "$5" true "${7:-none}" "${8:-none}"
+            fi
         fi
     }
+}
+
+@test "perchcomp alone requests persistence handling" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    printf '%s\n' 'quiet perchcomp=zstd' >"$MINIOS_CMDLINE_FILE"
+
+    persistence_requested
+}
+
+@test "both reset modes run inside each mounted writable backend before metadata publication" {
+    for mode in native raw dynfilefs dynblk vmdk; do
+        for reset in settings data; do
+            setup_dispatch "$mode" ext4
+            export TEST_CHANGES
+            PAYLOAD="$WORK/payload-$mode-$reset"
+            export PAYLOAD
+            mkdir -p "$PAYLOAD/etc" "$PAYLOAD/home/live" "$PAYLOAD/usr/bin" "$PAYLOAD/srv"
+            printf 'identity\n' >"$PAYLOAD/etc/passwd"
+            printf 'setting\n' >"$PAYLOAD/etc/custom.conf"
+            printf 'document\n' >"$PAYLOAD/home/live/document"
+            printf 'data\n' >"$PAYLOAD/srv/data"
+            printf 'program\n' >"$PAYLOAD/usr/bin/program"
+            printf 'default=1\nsession_mode[1]=%s\nsession_version[1]=old\n' "$mode" >"$TEST_CHANDIR/session.conf"
+            restore_perch_session() { printf '1 %s false none none %s\n' "$TEST_MODE" "$reset"; }
+            mountpoint() { [ "$2" = "$TEST_CHANGES" ]; }
+            make_mock mount 'for target do :; done; if [ "$target" = "$TEST_CHANGES" ]; then mkdir -p "$target"; cp -a "$PAYLOAD/." "$target/"; fi'
+            persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+            [ -f "$TEST_CHANGES/changes/etc/passwd" ]
+            [ -f "$TEST_CHANGES/changes/home/live/document" ]
+            [ -f "$TEST_CHANGES/changes/srv/data" ]
+            [ ! -e "$TEST_CHANGES/changes/usr/bin" ]
+            if [ "$reset" = settings ]; then
+                [ -f "$TEST_CHANGES/changes/etc/custom.conf" ]
+            else
+                [ ! -e "$TEST_CHANGES/changes/etc/custom.conf" ]
+            fi
+            [ ! -e "$TEST_CHANGES/.minios-session-reset" ]
+            grep -Fqx 'session_union[1]=overlayfs' "$TEST_CHANDIR/session.conf"
+            # Read-only source fixture stands in for the common root/module.
+            [ -f "$PAYLOAD/usr/bin/program" ]
+            rm -rf "$TEST_CHANGES"
+        done
+    done
+}
+
+@test "Secure Boot efivar disables DynBlk and VMDK" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    set_secure_boot 1
+
+    secure_boot_enabled
+    run dynblk_available
+    [ "$status" -ne 0 ]
+    run vmdk_available
+    [ "$status" -ne 0 ]
+
+    set_secure_boot 0
+    run secure_boot_enabled
+    [ "$status" -ne 0 ]
+    dynblk_available
+    vmdk_available
+}
+
+@test "DynBlk codec probe requires registered compression providers" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    export MINIOS_PROC_CRYPTO="$WORK/proc-crypto"
+    cat >"$MINIOS_PROC_CRYPTO" <<'EOF'
+name         : lzo
+type         : compression
+
+name         : deflate
+type         : scomp
+
+name         : zstd
+type         : compression
+EOF
+    modprobe() {
+        [ "$1" != -q ] || shift
+        case "$1" in
+        crypto-lz4)
+            cat >>"$MINIOS_PROC_CRYPTO" <<'EOF'
+name         : lz4
+type         : compression
+EOF
+            return 0
+            ;;
+        *) return 1 ;;
+        esac
+    }
+
+    dynblk_codec_available none
+    dynblk_codec_available lzo
+    dynblk_codec_available zstd
+    dynblk_codec_available lz4
+    run dynblk_codec_available deflate
+    [ "$status" -ne 0 ]
+    run dynblk_codec_available 842
+    [ "$status" -ne 0 ]
+}
+
+@test "layered LUKS capability rejects the old empty marker" {
+    . "$LIB"
+    marker="$WORK/crypt-marker"
+    : >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    run luks_layer_available
+    [ "$status" -ne 0 ]
+
+    printf '%s\n' luks-layer-v1 >"$marker"
+    luks_layer_available
+}
+
+@test "existing session encryption comes only from metadata" {
+    . "$LIB"
+    chandir="$WORK/metadata-encryption/changes"
+    mkdir -p "$chandir/1"
+    printf '%s\n' 'default=1' 'session_mode[1]=raw' >"$chandir/session.conf"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    PERCHSIZE=0
+
+    run restore_perch_session /dev/test "$chandir" resume resume raw false luks
+    [ "$status" -eq 0 ]
+    [ "$output" = '1 raw false none none' ]
+
+    rm -f "$chandir/session.json"
+    printf '%s\n' 'session_encryption[1]=luks' >>"$chandir/session.conf"
+    run restore_perch_session /dev/test "$chandir" resume resume raw false none
+    [ "$status" -eq 0 ]
+    [ "$output" = '1 raw false luks none' ]
+}
+
+@test "unsupported encrypted session metadata fails closed" {
+    . "$LIB"
+    chandir="$WORK/invalid-encryption/changes"
+    mkdir -p "$chandir/1"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    PERCHSIZE=0
+
+    for metadata in \
+        'session_mode[1]=native|session_encryption[1]=luks' \
+        'session_mode[1]=squashfs|session_encryption[1]=luks' \
+        'session_mode[1]=raw|session_encryption[1]=unknown' \
+        'session_mode[1]=luks'; do
+        rm -f "$chandir/session.json"
+        {
+            printf '%s\n' 'default=1'
+            printf '%s\n' "$metadata" | tr '|' '\n'
+        } >"$chandir/session.conf"
+        run restore_perch_session /dev/test "$chandir" resume resume '' false none
+        [ "$status" -ne 0 ]
+        [[ "$output" == *'unsupported persistence metadata'* ]]
+    done
 }
 
 @test "LiveKit DynFileFS is not limited to 4000MB on FAT32" {
@@ -106,8 +289,211 @@ setup_dispatch() {
     persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
     perch_state_commit "$WORK/union"
     assert_log "truncate -s 64M $TEST_DATA/changes/1/changes.img"
-    assert_log "mount -o loop,errors=remount-ro $TEST_DATA/changes/1/changes.img $TEST_CHANGES"
+    assert_log "mount -o loop,noatime,errors=remount-ro $TEST_DATA/changes/1/changes.img $TEST_CHANGES"
     ! grep -Fq '@mount.dynfilefs' "$LOG"
+}
+
+@test "dynblk creates and mounts a block device without a loop" {
+    setup_dispatch dynblk ext4 64
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 64MiB --compression none --format dynblk --execute"
+    assert_log "mke2fs -t ext4 -F -E nodiscard /dev/dynblk7"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+    ! grep -Fq 'mount -o loop' "$LOG"
+    grep -Fqx 'session_mode[1]=dynblk' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'dynblk_device=/dev/dynblk7' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+}
+
+@test "unavailable dynblk request follows the standard native persistence route" {
+    setup_dispatch dynblk ext4 64
+    dynblk_available() { return 1; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "restore:new:native"
+    assert_log "mount --bind $TEST_CHANDIR/1 $TEST_CHANGES"
+    ! grep -Fq 'dynblk create ' "$LOG"
+    grep -Fqx 'session_mode[1]=native' "$TEST_CHANDIR/session.conf"
+}
+
+@test "Secure Boot dynblk request falls back before modprobe or create" {
+    setup_dispatch dynblk ext4 64
+    set_secure_boot 1
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "restore:new:native"
+    assert_log "mount --bind $TEST_CHANDIR/1 $TEST_CHANGES"
+    ! grep -Fq 'dynblk create ' "$LOG"
+    grep -Fqx 'session_mode[1]=native' "$TEST_CHANDIR/session.conf"
+}
+
+@test "auto-resume preserves an unavailable dynblk session and creates a native replacement" {
+    setup_dispatch native ext4 64
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/volume000.db"
+    dynblk_available() { return 1; }
+    cmdline_value() {
+        case "$1" in
+        perchdir) printf '%s\n' resume ;;
+        perchmode) printf '%s\n' '' ;;
+        perchsize) printf '%s\n' 64 ;;
+        perchcomp) printf '%s\n' none ;;
+        *) return 0 ;;
+        esac
+    }
+    restore_perch_session() {
+        printf 'restore:%s:%s\n' "$4" "$5" >>"$MINIOS_TEST_LOG"
+        if [ "$4" = resume ]; then
+            printf '%s\n' '1 dynblk false'
+        else
+            mkdir -p "$TEST_CHANDIR/2"
+            printf '%s\n' '2 native true'
+        fi
+    }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "restore:resume:"
+    assert_log "restore:new:native"
+    assert_log "mount --bind $TEST_CHANDIR/2 $TEST_CHANGES"
+    [ -f "$TEST_CHANDIR/1/volume000.db" ]
+    grep -Fqx 'session_mode[2]=native' "$TEST_CHANDIR/session.conf"
+}
+
+@test "dynblk automatic sizing caps at 16GiB when backing space is sufficient" {
+    setup_dispatch dynblk ext4
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 33554432 0 33554432 0% /"; }
+    cmdline_value() {
+        case "$1" in
+        perchdir) printf '%s\n' new ;;
+        perchmode) printf '%s\n' dynblk ;;
+        perchsize) printf '%s\n' '' ;;
+        perchcomp) printf '%s\n' zstd ;;
+        *) return 0 ;;
+        esac
+    }
+    dynblk_codec_available() { [ "$1" = zstd ]; }
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 16384MiB --compression zstd --format dynblk --execute"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+}
+
+@test "dynblk unavailable explicit compression fails before create" {
+    setup_dispatch dynblk ext4 64
+    cmdline_value() {
+        case "$1" in
+        perchdir) printf '%s\n' new ;;
+        perchmode) printf '%s\n' dynblk ;;
+        perchsize) printf '%s\n' 64 ;;
+        perchcomp) printf '%s\n' zstd ;;
+        *) return 0 ;;
+        esac
+    }
+    dynblk_codec_available() { return 1; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    ! grep -Fq 'dynblk create ' "$LOG"
+    grep -Fq "compression 'zstd' is unavailable" "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
+}
+
+@test "dynblk automatic sizing keeps the reserve free on a small backing store" {
+    setup_dispatch dynblk ext4 0
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 3145728 0 3145728 0% /"; }
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    # 3072 MiB available minus the 256 MiB default reserve.
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 2816MiB --compression none --format dynblk --execute"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+}
+
+@test "dynblk automatic sizing below the free-space reserve falls back to memory" {
+    setup_dispatch dynblk ext4 0
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 1048576 917504 131072 88% /"; }
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    ! grep -Fq 'dynblk create ' "$LOG"
+    ! grep -Fq 'mke2fs ' "$LOG"
+    [ ! -d "$TEST_CHANDIR/1" ]
+    grep -Fqx 'boot_level=failed' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fq 'no space is available' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
+}
+
+@test "dynblk create delegates the mapping budget on 512MiB-class RAM" {
+    # These mocked tests check delegation, not actual driver memory usage.
+    # Real low-memory admission is covered by submodules/dynblk/tests/vm/.
+    printf '%s\n' 'MemTotal:        474112 kB' >"$MINIOS_PROC_MEMINFO"
+    setup_dispatch dynblk ext4 16384
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 16384MiB --compression none --format dynblk --execute"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+}
+
+@test "dynblk create delegates the mapping budget on 1GiB-class RAM" {
+    printf '%s\n' 'MemTotal:        999424 kB' >"$MINIOS_PROC_MEMINFO"
+    setup_dispatch dynblk ext4 32768
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 32768MiB --compression none --format dynblk --execute"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+}
+
+@test "dynblk preserves explicit thin capacity without a shell map-budget warning" {
+    printf '%s\n' 'MemTotal:        474112 kB' >"$MINIOS_PROC_MEMINFO"
+    setup_dispatch dynblk ext4 32768
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 32768MiB --compression none --format dynblk --execute"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+    grep -Fqx 'boot_level=ok' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    [ ! -s "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings" ]
+}
+
+@test "dynblk resume without perchsize delegates the mapping budget and preserves capacity" {
+    setup_dispatch dynblk ext4
+    TEST_SIZE=""
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/volume000.db"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk load $TEST_CHANDIR/1/volume000.db --format dynblk --execute"
+    assert_log "e2fsck -p /dev/dynblk7"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+    ! grep -Eq '^dynblk (create|grow) ' "$LOG"
+    ! grep -Fq 'resize2fs ' "$LOG"
+}
+
+@test "dynblk resume loads stored geometry and grows only when explicitly requested" {
+    setup_dispatch dynblk ext4 96
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/volume000.db"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk load $TEST_CHANDIR/1/volume000.db --format dynblk --execute"
+    assert_log "e2fsck -p /dev/dynblk7"
+    assert_log "dynblk grow /dev/dynblk7 96MiB --execute"
+    assert_log "resize2fs -f /dev/dynblk7"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+}
+
+@test "dynblk activation failure continues in memory and is published as failed" {
+    setup_dispatch dynblk ext4 64
+    make_mock dynblk 'test "$1" != create'
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    ! grep -Fq 'mke2fs ' "$LOG"
+    ! grep -Fq 'mount -o noatime,errors=remount-ro /dev/dynblk7' "$LOG"
+    [ ! -f "$TEST_CHANDIR/session.conf" ] || ! grep -q '^default=' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'boot_level=failed' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
 }
 
 @test "native metadata failure unwinds activation and removes a new session" {
@@ -298,7 +684,7 @@ setup_dispatch() {
     ! grep -q '^session_state\[1\]=dirty$' "$conf"
 }
 
-@test "new SquashFS selection does not reserve a numbered directory" {
+@test "new SquashFS selection reserves a numbered metadata directory" {
     # shellcheck source=/dev/null
     . "$LIB"
     chandir="$WORK/new-squashfs/changes"
@@ -307,12 +693,43 @@ setup_dispatch() {
 
     run restore_perch_session /dev/test "$chandir" new new squashfs
 
-    [ "$status" -ne 0 ]
-    run bash -c 'find "$1" -mindepth 1 -maxdepth 1 -type d -name "[0-9]*" -print -quit' _ "$chandir"
     [ "$status" -eq 0 ]
-    [ -z "$output" ]
+    [ "$output" = "1 squashfs true none none" ]
+    [ -d "$chandir/1" ]
     [ ! -f "$chandir/session.conf" ]
     [ ! -f "$chandir/session.json" ]
+}
+
+@test "new SquashFS session starts as metadata-only generation zero" {
+    setup_dispatch squashfs ext4
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    [ ! -e "$TEST_CHANDIR/1/changes.sb" ]
+    grep -Fqx 'session_mode[1]=squashfs' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'session_policy[1]=shutdown' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'session_generation[1]=0' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'session_union[1]=overlayfs' "$TEST_CHANDIR/session.conf"
+    ! grep -Fq 'session_digest[1]=' "$TEST_CHANDIR/session.conf"
+    ! grep -Fq 'session_compressed[1]=' "$TEST_CHANDIR/session.conf"
+    ! grep -Fq 'session_footprint[1]=' "$TEST_CHANDIR/session.conf"
+    assert_log "truncate -s 67108864 $WORK/squashfs-ext4/.minios-upper-1.ext4"
+    [ "$MINIOS_SQUASHFS_POLICY" = shutdown ]
+}
+
+@test "SquashFS generation zero rejects an unexpected snapshot artifact" {
+    setup_dispatch squashfs ext4
+    mkdir -p "$TEST_CHANDIR/1"
+    printf '%s\n' 'session_mode[1]=squashfs' 'session_policy[1]=shutdown' \
+        'session_generation[1]=0' 'session_union[1]=overlayfs' \
+        >"$TEST_CHANDIR/session.conf"
+    : >"$TEST_CHANDIR/1/changes.sb"
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    grep -Fqx 'boot_level=failed' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fq 'could not be restored; continuing in memory' \
+        "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
 }
 
 @test "LiveKit DynFileFS dispatches to its existing container helper" {
@@ -323,8 +740,71 @@ setup_dispatch() {
 
 @test "unknown persistence mode retains native to DynFileFS compatibility on FAT" {
     setup_dispatch legacy-fat vfat
+    dynblk_available() { return 1; }
     persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
     assert_log "@mount.dynfilefs -f $TEST_DATA/changes/1/changes.dat -m $TEST_CHANGES -p 4000 -s 64"
+}
+
+@test "native fallback prefers DynBlk on non-POSIX filesystems" {
+    for fs in vfat exfat ntfs3 ntfs-3g; do
+        setup_dispatch native "$fs"
+        persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+        assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 64MiB --compression none --format dynblk --execute"
+        assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+        grep -Fqx 'session_mode[1]=dynblk' "$TEST_CHANDIR/session.conf"
+        ! grep -Fq '@mount.dynfilefs ' "$LOG"
+        [ ! -e "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings" ]
+    done
+}
+
+@test "native fallback uses DynFileFS when DynBlk is unavailable" {
+    for fs in vfat exfat ntfs3 ntfs-3g; do
+        setup_dispatch native "$fs"
+        dynblk_available() { return 1; }
+        persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+        assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 64"
+        grep -Fqx 'session_mode[1]=dynfilefs' "$TEST_CHANDIR/session.conf"
+        ! grep -Fq 'dynblk create ' "$LOG"
+        [ ! -e "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings" ]
+    done
+}
+
+@test "native fallback uses DynFileFS under Secure Boot" {
+    set_secure_boot 1
+    for fs in vfat exfat ntfs3 ntfs-3g; do
+        setup_dispatch native "$fs"
+        persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+        assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 64"
+        grep -Fqx 'session_mode[1]=dynfilefs' "$TEST_CHANDIR/session.conf"
+        ! grep -Fq 'dynblk create ' "$LOG"
+        [ ! -e "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings" ]
+    done
+}
+
+@test "failed POSIX probe falls back to DynBlk when available" {
+    setup_dispatch native ext4
+    make_mock ln 'exit 1'
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 64MiB --compression none --format dynblk --execute"
+    grep -Fqx 'session_mode[1]=dynblk' "$TEST_CHANDIR/session.conf"
+    grep -Fq 'Native mode failed, falling back to DynBlk.' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
+    ! grep -Fq '@mount.dynfilefs ' "$LOG"
+}
+
+@test "failed POSIX probe falls back to DynFileFS when DynBlk is unavailable" {
+    setup_dispatch native ext4
+    dynblk_available() { return 1; }
+    make_mock ln 'exit 1'
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 64"
+    grep -Fqx 'session_mode[1]=dynfilefs' "$TEST_CHANDIR/session.conf"
+    grep -Fq 'Native mode failed, falling back to DynFileFS.' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
+    ! grep -Fq 'dynblk create ' "$LOG"
 }
 
 @test "legacy ntfs and near matches do not masquerade as ntfs3" {
@@ -403,6 +883,39 @@ setup_dispatch() {
     [ "$(get_union_fs)" = aufs ]
 }
 
+@test "Secure Boot never probes aufs-ng and falls back to OverlayFS" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    set_secure_boot 1
+    log="$WORK/secure-aufs-modprobe.log"
+    debug_log() { :; }
+    cmdline_value() { :; }
+    refresh_devs() { :; }
+    aufs_is_supported() { return 1; }
+    modprobe() {
+        printf '%s\n' "$1" >>"$log"
+        [ "$1" = overlay ]
+    }
+
+    init_union_modules
+
+    grep -Fqx overlay "$log"
+    ! grep -Fqx aufs "$log"
+    ! grep -Fqx aufs-ng "$log"
+}
+
+@test "Secure Boot refuses an already loaded aufs-ng union" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    set_secure_boot 1
+    export MINIOS_SYS_MODULE="$WORK/sys/module"
+    mkdir -p "$MINIOS_SYS_MODULE/aufs_ng"
+    aufs_is_supported() { return 0; }
+    cmdline_value() { [ "$1" = union ] && printf '%s\n' aufs; }
+
+    [ "$(get_union_fs)" = overlayfs ]
+}
+
 @test "AUFS mount options distinguish classic AUFS from aufs-ng" {
     # shellcheck source=/dev/null
     . "$LIB"
@@ -421,11 +934,12 @@ setup_dispatch() {
         '-t aufs -o xino=/.xino,br:/memory/ng=rw aufs /union' ]
 }
 
-@test "runtime union removes only visible OverlayFS whiteout devices" {
+@test "aufs-ng runtime union removes only visible OverlayFS whiteout devices" {
     # shellcheck source=/dev/null
     . "$LIB"
     log="$WORK/removed-whiteouts.log"
     get_union_fs() { printf '%s\n' aufs; }
+    aufs_ng_is_loaded() { return 0; }
     find() {
         printf '%s\n' /union/etc/removed /union/dev/console
     }
@@ -448,11 +962,12 @@ setup_dispatch() {
     [ "$(cat "$log")" = /union/etc/removed ]
 }
 
-@test "runtime union removes an unstatable whiteout shadowing a lower symlink" {
+@test "aufs-ng runtime union removes an unstatable whiteout shadowing a lower symlink" {
     # shellcheck source=/dev/null
     . "$LIB"
     log="$WORK/removed-shadow.log"
     get_union_fs() { printf '%s\n' aufs; }
+    aufs_ng_is_loaded() { return 0; }
     find() { printf '%s\n' /union/etc/rc0.d/K02eudev; }
     stat() { return 1; }
     rm() {
@@ -471,6 +986,7 @@ setup_dispatch() {
     # shellcheck source=/dev/null
     . "$LIB"
     get_union_fs() { printf '%s\n' aufs; }
+    aufs_ng_is_loaded() { return 0; }
     active="/tmp/minios-aufs-active-branches.$$"
     /bin/rm -f "$active"
     find() { return 1; }
@@ -519,6 +1035,21 @@ setup_dispatch() {
     cmp "$source_inventory" "$runtime_inventory"
 }
 
+@test "classic AUFS normalizes module whiteout devices too" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    get_union_fs() { printf '%s\n' aufs; }
+    aufs_ng_is_loaded() { return 1; }
+    find() { printf '%s\n' /union/deleted; }
+    stat() { printf '0:0\n'; }
+    rm() {
+        case "$*" in *'/union/deleted') printf '%s\n' "$*" >"$WORK/removed" ;; esac
+    }
+
+    normalize_module_whiteouts /union
+    grep -Fq /union/deleted "$WORK/removed"
+}
+
 @test "OverlayFS runtime keeps native module whiteouts untouched" {
     # shellcheck source=/dev/null
     . "$LIB"
@@ -528,8 +1059,8 @@ setup_dispatch() {
     normalize_module_whiteouts /union
 }
 
-@test "LUKS activation failure continues without unencrypted persistence" {
-    setup_dispatch luks vfat
+@test "unavailable Raw LUKS layer continues without unencrypted persistence" {
+    setup_dispatch raw vfat 64 luks
     persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
     ! grep -Fq 'restore:new:native' "$LOG"
     ! grep -Fq '@mount.dynfilefs' "$LOG"
@@ -538,6 +1069,273 @@ setup_dispatch() {
     grep -Fqx 'boot_level=failed' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
     ! grep -Fqx 'boot_level=ok' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
     grep -Fq 'persistence' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
+}
+
+@test "Raw LUKS creates changes.img through an owned loop and publishes ownership" {
+    setup_dispatch raw ext4 64 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n%s\n' secret-pass secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    make_mock stty
+    make_mock losetup 'case "$1" in --find) printf "%s\n" /dev/loop7 ;; esac'
+    luks_mapper_ready() { return 0; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+
+    assert_log "losetup --find --show -- $TEST_CHANDIR/1/changes.img"
+    assert_log 'cryptsetup luksFormat --type luks2 --batch-mode --key-file - /dev/loop7'
+    assert_log 'cryptsetup open --type luks --key-file - /dev/loop7 minios-perch-1'
+    assert_log "mke2fs -t ext4 -F /dev/mapper/minios-perch-1"
+    grep -Fqx 'session_mode[1]=raw' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'session_encryption[1]=luks' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'encryption=luks' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'crypt_mapper=minios-perch-1' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'loop_device=/dev/loop7' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    ! grep -Fq secret-pass "$LOG"
+}
+
+@test "Raw LUKS rejects three wrong passwords without plaintext fallback" {
+    setup_dispatch raw ext4 64 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n%s\n%s\n' wrong-one wrong-two wrong-three >"$MINIOS_PERSISTENCE_TTY"
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/changes.img"
+    printf '%s\n' 'default=1' 'session_mode[1]=raw' \
+        'session_encryption[1]=luks' >"$TEST_CHANDIR/session.conf"
+    make_mock stty
+    make_mock losetup 'case "$1" in --find) printf "%s\n" /dev/loop8 ;; esac'
+    make_mock cryptsetup 'case "$1" in open) exit "${OPEN_FAILURE:-2}" ;; esac'
+    fatal() { printf 'fatal:%s\n' "$*" >>"$MINIOS_TEST_LOG"; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    [ "$(grep -Fc 'cryptsetup open --type luks --key-file - /dev/loop8 minios-perch-1' "$LOG")" -eq 6 ]
+    assert_log 'losetup --detach /dev/loop8'
+    assert_log 'fatal:Incorrect password for encrypted persistence session #1'
+    ! grep -Fq 'mount -o loop,noatime,errors=remount-ro' "$LOG"
+    ! grep -Fq '@mount.dynfilefs' "$LOG"
+    ! grep -Fq wrong- "$LOG"
+
+    : >"$LOG"
+    OPEN_FAILURE=4 persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    [ "$(grep -Fc 'cryptsetup open --type luks' "$LOG")" -eq 1 ]
+    assert_log 'losetup --detach /dev/loop8'
+    if grep -Fq 'Incorrect password' "$LOG"; then return 1; fi
+}
+
+@test "DynBlk LUKS resumes and reopens a session with a newline in the key file" {
+    setup_dispatch dynblk ext4 128 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n' manager-test-password >"$MINIOS_PERSISTENCE_TTY"
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/volume000.db"
+    printf '%s\n' 'default=1' 'session_mode[1]=dynblk' \
+        'session_encryption[1]=luks' >"$TEST_CHANDIR/session.conf"
+    make_mock stty
+    make_mock cryptsetup 'case "$1" in open) IFS= read -r password && [ "$password" = manager-test-password ] || exit 2 ;; esac'
+    luks_mapper_ready() { return 0; }
+
+    { set -x; persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true; set +x; } 2>"$WORK/trace"
+
+    [ "$(grep -Fc 'cryptsetup open --type luks --key-file - /dev/dynblk7 minios-perch-1' "$LOG")" -eq 4 ]
+    [ "$MINIOS_PENDING_PERSISTENCE_MODE" = dynblk ]
+    grep -Fq luks_reopen "$WORK/trace"
+    if grep -Fq manager-test-password "$LOG" "$WORK/trace"; then return 1; fi
+}
+
+@test "DynFileFS LUKS stacks FUSE loop mapper and ext4 ownership" {
+    setup_dispatch dynfilefs vfat 8000 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n%s\n' secret-pass secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    make_mock stty
+    make_mock umount
+    make_mock losetup 'case "$1" in --find) printf "%s\n" /dev/loop9 ;; esac'
+    luks_mapper_ready() { return 0; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 8000"
+    assert_log "losetup --find --show -- $TEST_CHANGES/virtual.dat"
+    assert_log 'cryptsetup luksFormat --type luks2 --batch-mode --key-file - /dev/loop9'
+    assert_log "mount -o noatime,errors=remount-ro /dev/mapper/minios-perch-1 $TEST_CHANGES"
+    grep -Fqx 'session_mode[1]=dynfilefs' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'session_encryption[1]=luks' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'loop_device=/dev/loop9' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+}
+
+@test "DynBlk LUKS uses its block device directly and disables compression" {
+    setup_dispatch dynblk ext4 64 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n%s\n' secret-pass secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    make_mock stty
+    luks_mapper_ready() { return 0; }
+    cmdline_value() {
+        case "$1" in
+        perchdir) printf '%s\n' new ;;
+        perchmode) printf '%s\n' dynblk ;;
+        perchsize) printf '%s\n' 64 ;;
+        perchencrypt) printf '%s\n' luks ;;
+        perchcomp) printf '%s\n' zstd ;;
+        *) return 0 ;;
+        esac
+    }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 64MiB --compression none --format dynblk --execute"
+    assert_log 'cryptsetup luksFormat --type luks2 --batch-mode --key-file - /dev/dynblk7'
+    assert_log 'mke2fs -t ext4 -F -E nodiscard /dev/mapper/minios-perch-1'
+    assert_log "mount -o noatime,errors=remount-ro /dev/mapper/minios-perch-1 $TEST_CHANGES"
+    ! grep -Fq 'losetup ' "$LOG"
+    grep -Fqx 'dynblk_device=/dev/dynblk7' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'loop_device=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+}
+
+@test "DynBlk LUKS authenticates before backend growth and reopens the mapper" {
+    setup_dispatch dynblk ext4 128 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n' secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/volume000.db"
+    printf '%s\n' 'default=1' 'session_mode[1]=dynblk' \
+        'session_encryption[1]=luks' >"$TEST_CHANDIR/session.conf"
+    make_mock stty
+    luks_mapper_ready() { return 0; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "dynblk load $TEST_CHANDIR/1/volume000.db --format dynblk --execute"
+    open_line=$(grep -Fn 'cryptsetup open --type luks --key-file - /dev/dynblk7 minios-perch-1' "$LOG" | head -n 1 | cut -d: -f1)
+    close_line=$(grep -Fn 'cryptsetup close minios-perch-1' "$LOG" | head -n 1 | cut -d: -f1)
+    grow_line=$(grep -Fn 'dynblk grow /dev/dynblk7 128MiB --execute' "$LOG" | head -n 1 | cut -d: -f1)
+    reopen_line=$(grep -Fn 'cryptsetup open --type luks --key-file - /dev/dynblk7 minios-perch-1' "$LOG" | tail -n 1 | cut -d: -f1)
+    [ "$open_line" -lt "$close_line" ]
+    [ "$close_line" -lt "$grow_line" ]
+    [ "$grow_line" -lt "$reopen_line" ]
+    assert_log 'resize2fs -f /dev/mapper/minios-perch-1'
+}
+
+@test "DynFileFS LUKS authenticates before virtual growth and reopens its loop" {
+    setup_dispatch dynfilefs vfat 128 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n' secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/changes.dat"
+    printf '%s\n' 'default=1' 'session_mode[1]=dynfilefs' \
+        'session_size[1]=64' 'session_encryption[1]=luks' >"$TEST_CHANDIR/session.conf"
+    make_mock stty
+    make_mock umount
+    make_mock losetup 'case "$1" in --find) printf "%s\n" /dev/loop9 ;; esac'
+    make_mock ls 'printf "%s\n" "-rw------- 1 0 0 67108864 Jan 1 00:00 $4"'
+    luks_mapper_ready() { return 0; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000"
+    assert_log 'cryptsetup close minios-perch-1'
+    assert_log 'losetup --detach /dev/loop9'
+    assert_log "umount $TEST_CHANGES"
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 128"
+    [ "$(grep -Fc 'losetup --find --show --' "$LOG")" -eq 2 ]
+    [ "$(grep -Fc 'cryptsetup open --type luks --key-file - /dev/loop9 minios-perch-1' "$LOG")" -eq 2 ]
+    assert_log 'resize2fs -f /dev/mapper/minios-perch-1'
+}
+
+@test "DynFileFS LUKS retries a busy backend while reopening after growth" {
+    setup_dispatch dynfilefs vfat 128 luks
+    marker="$WORK/crypt-marker"
+    retry_state="$WORK/dynfilefs-retry"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n' secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/changes.dat"
+    printf '%s\n' 'default=1' 'session_mode[1]=dynfilefs' \
+        'session_size[1]=64' 'session_encryption[1]=luks' >"$TEST_CHANDIR/session.conf"
+    export retry_state
+    make_mock stty
+    make_mock umount
+    make_mock sleep
+    make_mock losetup 'case "$1" in --find) printf "%s\n" /dev/loop9 ;; esac'
+    make_mock ls 'printf "%s\n" "-rw------- 1 0 0 67108864 Jan 1 00:00 $4"'
+    make_mock @mount.dynfilefs '
+mountpoint= has_size=false
+while [ $# -gt 0 ]; do
+    case "$1" in -m) mountpoint=$2; shift ;; -s) has_size=true; shift ;; esac
+    shift
+done
+if [ "$has_size" = true ] && [ ! -e "$retry_state" ]; then
+    : >"$retry_state"
+    exit 1
+fi
+mkdir -p "$mountpoint"
+: >"$mountpoint/virtual.dat"'
+    luks_mapper_ready() { return 0; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    [ "$(grep -Fc "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 128" "$LOG")" -eq 2 ]
+    assert_log 'sleep 1'
+    assert_log 'resize2fs -f /dev/mapper/minios-perch-1'
+}
+
+@test "Raw LUKS authenticates before backing-file growth and reopens its loop" {
+    setup_dispatch raw ext4 128 luks
+    marker="$WORK/crypt-marker"
+    printf '%s\n' luks-layer-v1 >"$marker"
+    MINIOS_CRYPT_MARKERS="$marker"
+    MINIOS_PERSISTENCE_TTY="$WORK/tty"
+    MINIOS_PERSISTENCE_TTY_OUTPUT=/dev/null
+    printf '%s\n' secret-pass >"$MINIOS_PERSISTENCE_TTY"
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/changes.img"
+    printf '%s\n' 'default=1' 'session_mode[1]=raw' \
+        'session_size[1]=64' 'session_encryption[1]=luks' >"$TEST_CHANDIR/session.conf"
+    make_mock stty
+    make_mock losetup 'case "$1" in --find) printf "%s\n" /dev/loop9 ;; esac'
+    make_mock ls 'printf "%s\n" "-rw------- 1 0 0 67108864 Jan 1 00:00 $4"'
+    luks_mapper_ready() { return 0; }
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log 'cryptsetup close minios-perch-1'
+    assert_log 'losetup --detach /dev/loop9'
+    assert_log "truncate -s 128M $TEST_CHANDIR/1/changes.img"
+    [ "$(grep -Fc "losetup --find --show -- $TEST_CHANDIR/1/changes.img" "$LOG")" -eq 2 ]
+    [ "$(grep -Fc 'cryptsetup open --type luks --key-file - /dev/loop9 minios-perch-1' "$LOG")" -eq 2 ]
+    assert_log 'resize2fs -f /dev/mapper/minios-perch-1'
 }
 
 @test "close_owned_crypt removes only its explicitly supplied state" {
@@ -604,17 +1402,94 @@ setup_dispatch() {
 
 @test "automatic DynFileFS sizing also keeps perchreserve free" {
     setup_dispatch dynfilefs ext4 0
+    TEST_RESERVE=512
     df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 9216000 0 9216000 0% /"; }
     persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
-    # 9000 MB available minus 256 MB reserve, rounded down to a 1000 MB boundary.
-    assert_log "@mount.dynfilefs -f $TEST_DATA/changes/1/changes.dat -m $TEST_CHANGES -p 4000 -s 8000"
+    # 8453 MiB of data + 34 MiB of metadata headroom + 1 MiB fixed
+    # + 512 MiB of perchreserve = 9000 MiB.
+    assert_log "@mount.dynfilefs -f $TEST_DATA/changes/1/changes.dat -m $TEST_CHANGES -p 4000 -s 8453"
 }
 
 @test "automatic DynFileFS sizing never grows past a small device" {
     setup_dispatch dynfilefs ext4 0
     df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 3145728 0 3145728 0% /"; }
     persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
-    assert_log "@mount.dynfilefs -f $TEST_DATA/changes/1/changes.dat -m $TEST_CHANGES -p 4000 -s 2000"
+    # 2804 + ceil(2804 / 256) + 1 = 2816 MiB, after the 256 MiB reserve.
+    assert_log "@mount.dynfilefs -f $TEST_DATA/changes/1/changes.dat -m $TEST_CHANGES -p 4000 -s 2804"
+}
+
+@test "automatic DynFileFS sizing caps at 16 GiB on a large device" {
+    setup_dispatch dynfilefs ext4 0
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 33554432 0 33554432 0% /"; }
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 16384"
+}
+
+@test "explicit DynFileFS sizing accounts for sparse roots rather than eager indexes" {
+    setup_dispatch dynfilefs vfat 1000000
+    printf '%s\n' 'MemTotal:       8388608 kB' >"$MINIOS_PROC_MEMINFO"
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 357376 0 357376 0% /"; }
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    # 93 MiB after the reserve fits four root tables and initial write
+    # headroom, not even half of an eager index for this virtual capacity.
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 1000000"
+}
+
+@test "explicit DynFileFS sizing leaves room for roots above the write allowance" {
+    setup_dispatch dynfilefs ext4 1000000
+    printf '%s\n' 'MemTotal:       8388608 kB' >"$MINIOS_PROC_MEMINFO"
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 329728 0 329728 0% /"; }
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    # After reserve, 66 MiB fits 64 MiB for initial writes, 1 MiB fixed
+    # and another 1 MiB for four 8-byte entries per 2 MiB logical region.
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 65536"
+}
+
+@test "DynFileFS limits requests by physical map and bounded cache estimates" {
+    setup_dispatch dynfilefs ext4 1000000
+    printf '%s\n' 'MemTotal:        524288 kB' >"$MINIOS_PROC_MEMINFO"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    # 64 MiB budget minus 4 MiB fixed and 40 MiB cache leaves 20 MiB
+    # for the 640-byte-per-MiB map/root allowance.
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 32768"
+}
+
+@test "DynFileFS retains the i686 request ceiling on a high-memory host" {
+    setup_dispatch dynfilefs ext4 3000000
+    printf '%s\n' 'MemTotal:      16777216 kB' >"$MINIOS_PROC_MEMINFO"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000 -s 2000000"
+}
+
+@test "large existing DynFileFS sessions resume without requesting growth" {
+    setup_dispatch dynfilefs ext4
+    TEST_SIZE=
+    printf '%s\n' 'MemTotal:        524288 kB' >"$MINIOS_PROC_MEMINFO"
+    df() { printf '%s\n' "Filesystem 1K-blocks Used Available Use% Mounted on" "/dev/test 1048576 1048576 0 100% /"; }
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/changes.dat"
+    printf '%s\n' 'default=1' 'session_mode[1]=dynfilefs' \
+        'session_size[1]=1000000' >"$TEST_CHANDIR/session.conf"
+
+    for TEST_SIZE in '' 2000000; do
+        : >"$LOG"
+        persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+        assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000"
+        grep -Fqx 'session_size[1]=1000000' "$TEST_CHANDIR/session.conf"
+    done
+}
+
+@test "DynFileFS boot sizing never passes a relative growth request to the backend" {
+    setup_dispatch dynfilefs ext4 +128
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/changes.dat"
+    printf '%s\n' 'default=1' 'session_mode[1]=dynfilefs' \
+        'session_size[1]=64' >"$TEST_CHANDIR/session.conf"
+
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+
+    assert_log "@mount.dynfilefs -f $TEST_CHANDIR/1/changes.dat -m $TEST_CHANGES -p 4000"
+    grep -Fqx 'session_size[1]=64' "$TEST_CHANDIR/session.conf"
 }
 
 @test "new DynFileFS session with no available capacity falls back to memory" {
@@ -644,7 +1519,7 @@ EOF
     run restore_perch_session /dev/test "$chandir" resume resume ""
 
     [ "$status" -eq 0 ]
-    [ "$output" = "7 dynfilefs false" ]
+    [ "$output" = "7 dynfilefs false none none" ]
     grep -Fqx 'default=7' "$chandir/session.conf"
     grep -Fqx 'session_mode[7]=dynfilefs' "$chandir/session.conf"
     grep -Fqx 'session_size[7]=2048' "$chandir/session.conf"
@@ -668,7 +1543,7 @@ EOF
     run restore_perch_session /dev/test "$chandir" resume resume ""
 
     [ "$status" -eq 0 ]
-    [ "$output" = "7 dynfilefs false" ]
+    [ "$output" = "7 dynfilefs false none none" ]
     grep -Fqx 'default=7' "$chandir/session.conf"
     grep -Fqx 'session_policy[7]=shutdown' "$chandir/session.conf"
 }
@@ -745,7 +1620,11 @@ EOF
     grep -Fqx "sessions_inode=$(stat -c '%i' "$TEST_CHANDIR")" \
         "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
     grep -Fqx 'active_generation=current' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
-    [ "$(wc -l <"$MINIOS_PERSISTENCE_RUNDIR/boot-state")" -eq 9 ]
+    grep -Fqx 'dynblk_device=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'encryption=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'crypt_mapper=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'loop_device=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    [ "$(wc -l <"$MINIOS_PERSISTENCE_RUNDIR/boot-state")" -eq 13 ]
     [ "$(stat -c '%a' "$MINIOS_PERSISTENCE_RUNDIR/boot-state")" = 600 ]
     [ ! -f "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings" ]
 }
@@ -980,12 +1859,9 @@ EOF
     persistence_requested
     printf '%s\n' 'boot=live toram=full perchmode=luks' >"$MINIOS_CMDLINE_FILE"
     persistence_requested
-    # A menu entry that only asks for the image to be prepared counts too.
-    printf '%s\n' 'boot=live toram=full perchformat=1' >"$MINIOS_CMDLINE_FILE"
-    persistence_requested
 }
 
-@test "toram copies changes only when explicit perch is present" {
+@test "system toram leaves persistence copying to its separate stage" {
     # shellcheck source=/dev/null
     . "$LIB"
     data="$WORK/media/minios"
@@ -1007,7 +1883,8 @@ EOF
     printf '%s\n' 'boot=live toram=full perch' >"$MINIOS_CMDLINE_FILE"
     second_ram=$(copy_to_ram "$data" "$changes")
     [ -f "$second_ram/01-core.sb" ]
-    [ -f "$second_ram/changes/user-file" ]
+    [ ! -f "$second_ram/changes/user-file" ]
+    [ -d "$second_ram/changes" ]
 }
 
 @test "Ventoy cleanup removes the ISO, raw partition, and unused persistence mappings" {
@@ -1026,9 +1903,10 @@ EOF
     assert_log "dmsetup remove ventoy"
 }
 
-@test "Ventoy persistence resolves dm device when mapper symlink is absent" {
+@test "ordinary Ventoy resolves its data partition when mapper symlink is absent" {
     # shellcheck source=/dev/null
     . "$LIB"
+    LIVEKITNAME=minios
     mkdir -p "$MINIOS_VENTOY_DIR" "$MINIOS_SYS_CLASS_BLOCK/dm-1/dm" "$MINIOS_DEV_ROOT"
     printf '%s\n' '0 100 linear /dev/sda1 0' >"$MINIOS_VENTOY_DIR/ventoy_dm_table"
     printf '%s\n' sda1 >"$MINIOS_SYS_CLASS_BLOCK/dm-1/dm/name"
@@ -1044,6 +1922,20 @@ EOF
     result=$(manage_perch_partition /dev/mapper/ventoy resume)
 
     [ "$result" = "$MINIOS_DEV_ROOT/dm-1/minios/changes" ]
+}
+
+@test "ordinary Ventoy still creates a standard numbered session" {
+    setup_dispatch native ext4
+    mkdir -p "$MINIOS_VENTOY_DIR"
+    : >"$MINIOS_VENTOY_DIR/ventoy_os_param"
+    printf '0 100 linear /dev/sda1 2048\n' >"$MINIOS_VENTOY_DIR/ventoy_dm_table"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    [ -f "$TEST_CHANDIR/session.conf" ]
+    grep -qx 'session_mode\[1\]=native' "$TEST_CHANDIR/session.conf"
+    [ "$MINIOS_PENDING_PERSISTENCE_MODE" = native ]
+    [ "$MINIOS_PENDING_PERSISTENCE_SESSION" = 1 ]
+    [ ! -e "$MINIOS_PERSISTENCE_RUNDIR/store-type" ]
+    assert_log "mount --bind $TEST_CHANDIR/1 $TEST_CHANGES"
 }
 
 @test "toram releases Ventoy mappings only after a successful RAM detach" {
@@ -1086,6 +1978,54 @@ EOF
     ! grep -Fqx cleanup "$LOG"
 }
 
+@test "toram releases only the outer data mount of a regular-file-backed ISO" {
+    . "$LIB"
+    MINIOS_SYS_CLASS_BLOCK="$WORK/sys"
+    mkdir -p "$MINIOS_SYS_CLASS_BLOCK/loop0/loop"
+    printf 'boot=live toram=full\n' >"$MINIOS_CMDLINE_FILE"
+    mounted_device() { echo /dev/loop0; }
+    mounted_dir() { dirname "$1"; }
+    umount() { echo "$1" >>"$WORK/unmounts"; }
+    ventoy_release_mappings() { :; }
+    for mode in nested whole; do
+        root="$WORK/$mode"
+        mkdir -p "$root/iso/minios" "$root/changes" "$root/data"
+        touch "$root/iso/minios/config.conf" "$root/data/live.iso"
+        backing=/dev/sda
+        [ "$mode" != nested ] || backing="$root/data/live.iso"
+        echo "$backing" >"$MINIOS_SYS_CLASS_BLOCK/loop0/loop/backing_file"
+        : >"$WORK/unmounts"
+        copy_to_ram "$root/iso/minios" "$root/changes"
+        echo "$root/iso" >"$WORK/expected"
+        [ "$mode" != nested ] || echo "$root/data" >>"$WORK/expected"
+        cmp "$WORK/expected" "$WORK/unmounts"
+    done
+}
+
+@test "toram full and trim retain the internal EFI source without copying the ESP" {
+    . "$LIB"
+    data="$WORK/media/minios"
+    changes="$WORK/memory/changes"
+    mkdir -p "$data/boot/EFI/boot" "$changes"
+    printf '%s\n' config >"$data/config.conf"
+    printf '%s\n' module >"$data/01-core.sb"
+    printf '%s\n' contract >"$data/boot/efi-manifest.json"
+    printf '%s\n' signed >"$data/boot/EFI/boot/bootx64.efi"
+    mounted_dir() { printf '%s\n' "$WORK/media"; }
+    mounted_device() { :; }
+    umount() { mv "$WORK/media/EFI" "$WORK/detached-efi"; }
+    ventoy_release_mappings() { :; }
+    for mode in full trim; do
+        mkdir -p "$WORK/media/EFI/other-os"
+        printf 'boot=live toram=%s\n' "$mode" >"$MINIOS_CMDLINE_FILE"
+        result=$(copy_to_ram "$data" "$changes")
+        [ "$result" = "$data" ]
+        grep -Fxq contract "$data/boot/efi-manifest.json"
+        grep -Fxq signed "$data/boot/EFI/boot/bootx64.efi"
+        [ ! -e "$WORK/media/EFI" ]
+    done
+}
+
 @test "toram keeps Ventoy mappings when persistence is requested" {
     # shellcheck source=/dev/null
     . "$LIB"
@@ -1116,7 +2056,8 @@ EOF
     grep -Fqx 'boot_level=failed' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
     grep -Fqx 'mode=unknown' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
     grep -Fqx 'session=unknown' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
-    [ "$(wc -l <"$MINIOS_PERSISTENCE_RUNDIR/boot-state")" -eq 9 ]
+    grep -Fqx 'dynblk_device=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    [ "$(wc -l <"$MINIOS_PERSISTENCE_RUNDIR/boot-state")" -eq 13 ]
 }
 
 @test "explicit persistence write failure publishes degraded runtime state" {
@@ -1222,6 +2163,181 @@ EOF
     grep -Fq 'fsck' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
 }
 
+@test "DynBlk setup offers only available compression codecs" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    export MINIOS_MENU_TTY=/dev/null
+    dynblk_available() { return 0; }
+    vmdk_available() { return 1; }
+    device_bestfs() { printf '%s\n' vfat; }
+    luks_layer_available() { return 1; }
+    dynblk_codec_available() {
+        case "$1" in
+        lz4 | zstd) return 0 ;;
+        *) return 1 ;;
+        esac
+    }
+    ncurses-menu() {
+        local title="" file=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+            -t) shift; title="$1" ;;
+            -f) shift; file="$1" ;;
+            esac
+            shift
+        done
+        case "$title" in
+        'Select storage:') printf '%s\n' DynBlk >&2 ;;
+        'Encryption:') printf '%s\n' None >&2 ;;
+        'Compression:')
+            cp "$file" "$WORK/compression-options"
+            printf '%s\n' zstd >&2
+            ;;
+        *) return 1 ;;
+        esac
+    }
+
+    run select_new_session_mode /dev/test
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "dynblk none zstd" ]
+    [ "$(cat "$WORK/compression-options")" = "$(printf '%s\n' None lz4 zstd)" ]
+    ! grep -Fqx 842 "$WORK/compression-options"
+}
+
+@test "encrypted DynBlk setup skips compression selection" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    export MINIOS_MENU_TTY=/dev/null
+    dynblk_available() { return 0; }
+    vmdk_available() { return 1; }
+    device_bestfs() { printf '%s\n' vfat; }
+    luks_layer_available() { return 0; }
+    dynblk_codec_available() { return 0; }
+    ncurses-menu() {
+        local title=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+            -t) shift; title="$1" ;;
+            esac
+            shift
+        done
+        case "$title" in
+        'Select storage:') printf '%s\n' DynBlk >&2 ;;
+        'Encryption:') printf '%s\n' LUKS2 >&2 ;;
+        'Compression:')
+            : >"$WORK/compression-was-called"
+            return 1
+            ;;
+        *) return 1 ;;
+        esac
+    }
+
+    run select_new_session_mode /dev/test
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "dynblk luks none" ]
+    [ ! -e "$WORK/compression-was-called" ]
+}
+
+@test "setup carries selected DynBlk compression to creation state" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    chandir="$WORK/setup-dynblk/changes"
+    mkdir -p "$chandir"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    select_new_session_mode() { printf '%s\n' 'dynblk none zstd'; }
+    PERCHSIZE=0
+
+    run restore_perch_session /dev/test "$chandir" setup setup "" false none none
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "1 dynblk true none zstd" ]
+    [ -d "$chandir/1" ]
+}
+
+@test "ask on an empty store enters setup and creates the selected backend" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    chandir="$WORK/ask-empty/changes"
+    mkdir -p "$chandir"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    select_new_session_mode() { printf '%s\n' dynfilefs; }
+    PERCHSIZE=0
+
+    run restore_perch_session /dev/test "$chandir" ask ask "" false
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "1 dynfilefs true none none" ]
+    [ -d "$chandir/1" ]
+}
+
+@test "setup creates a new session with the interactively selected backend" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    chandir="$WORK/setup-empty/changes"
+    mkdir -p "$chandir"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    select_new_session_mode() { printf '%s\n' raw; }
+    PERCHSIZE=0
+
+    run restore_perch_session /dev/test "$chandir" setup setup "" false
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "1 raw true none none" ]
+    [ -d "$chandir/1" ]
+}
+
+@test "new remains automatic and does not invoke setup selection" {
+    # shellcheck source=/dev/null
+    . "$LIB"
+    chandir="$WORK/new-automatic/changes"
+    mkdir -p "$chandir"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    select_new_session_mode() { return 1; }
+    PERCHSIZE=0
+
+    run restore_perch_session /dev/test "$chandir" new new "" false
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "1 native true none none" ]
+    [ -d "$chandir/1" ]
+}
+
+@test "automatic new sessions keep native when DynBlk is unavailable" {
+    . "$LIB"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    dynblk_available() { return 1; }
+    select_new_session_mode() { return 1; }
+    PERCHSIZE=0
+
+    for action in new resume; do
+        chandir="$WORK/unavailable-$action/changes"
+        mkdir -p "$chandir"
+        run restore_perch_session /dev/test "$chandir" "$action" "$action" "" true
+        [ "$status" -eq 0 ]
+        [ "$output" = "1 native true none none" ]
+        [ -d "$chandir/1" ]
+    done
+}
+
+@test "automatic new sessions keep native under Secure Boot" {
+    . "$LIB"
+    set_secure_boot 1
+    get_union_fs() { printf '%s\n' overlayfs; }
+    select_new_session_mode() { return 1; }
+    PERCHSIZE=0
+
+    for action in new resume; do
+        chandir="$WORK/secure-boot-$action/changes"
+        mkdir -p "$chandir"
+        run restore_perch_session /dev/test "$chandir" "$action" "$action" "" true
+        [ "$status" -eq 0 ]
+        [ "$output" = "1 native true none none" ]
+        [ -d "$chandir/1" ]
+    done
+}
+
 @test "automatic resume creates the first session on an empty writable store" {
     # shellcheck source=/dev/null
     . "$LIB"
@@ -1233,8 +2349,46 @@ EOF
     run restore_perch_session /dev/test "$chandir" resume resume "" true
 
     [ "$status" -eq 0 ]
-    [ "$output" = "1 native true" ]
+    [ "$output" = "1 native true none none" ]
     [ -d "$chandir/1" ]
+}
+
+@test "automatic default does not override an explicitly selected backend" {
+    . "$LIB"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    dynblk_available() { echo 'Unexpected automatic backend probe' >&2; return 1; }
+    PERCHSIZE=0
+
+    for mode in native raw dynfilefs dynblk vmdk squashfs; do
+        chandir="$WORK/explicit-$mode/changes"
+        mkdir -p "$chandir"
+        run restore_perch_session /dev/test "$chandir" new new "$mode" false
+        [ "$status" -eq 0 ]
+        [ "$output" = "1 $mode true none none" ]
+    done
+}
+
+@test "automatic resume preserves existing backend and legacy native sessions" {
+    . "$LIB"
+    get_union_fs() { printf '%s\n' overlayfs; }
+    dynblk_available() { echo 'Unexpected automatic backend probe' >&2; return 1; }
+    PERCHSIZE=0
+
+    for mode in native raw dynfilefs dynblk vmdk squashfs legacy; do
+        chandir="$WORK/resume-$mode/changes"
+        mkdir -p "$chandir/1"
+        printf '%s\n' 'default=1' >"$chandir/session.conf"
+        expected=$mode
+        if [ "$mode" = legacy ]; then
+            expected=native
+        else
+            printf 'session_mode[1]=%s\n' "$mode" >>"$chandir/session.conf"
+        fi
+        run restore_perch_session /dev/test "$chandir" resume resume "" true
+        [ "$status" -eq 0 ]
+        [ "$output" = "1 $expected false none none" ]
+        [ ! -d "$chandir/2" ]
+    done
 }
 
 @test "automatic resume creates a new session on union mismatch" {
@@ -1250,7 +2404,7 @@ EOF
     run restore_perch_session /dev/test "$chandir" resume resume "" true
 
     [ "$status" -eq 0 ]
-    [ "$(printf '%s\n' "$output" | tail -n 1)" = "2 native true" ]
+    [ "$(printf '%s\n' "$output" | tail -n 1)" = "2 native true none none" ]
     [ -d "$chandir/2" ]
 }
 
@@ -1268,7 +2422,7 @@ EOF
 
     result=$(restore_perch_session /dev/test "$chandir" resume resume "" true 2>"$WORK/auto-union-warning.err")
 
-    [ "$result" = "2 native true" ]
+    [ "$result" = "2 native true none none" ]
     grep -Fq 'union filesystem mismatch detected' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
     grep -Fq 'Creating a new session' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
     grep -Fq 'union filesystem mismatch detected' "$WORK/auto-union-warning.err"
@@ -1325,7 +2479,7 @@ EOF
     persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
     # The session IS published (activation continued despite resize2fs failure).
     grep -Fqx 'default=1' "$TEST_CHANDIR/session.conf"
-    assert_log "mount -o loop,errors=remount-ro $TEST_CHANDIR/1/changes.img $TEST_CHANGES"
+    assert_log "mount -o loop,noatime,errors=remount-ro $TEST_CHANDIR/1/changes.img $TEST_CHANGES"
     # A warning is recorded for the resize failure.
     grep -Fq 'resize' "$MINIOS_PERSISTENCE_RUNDIR/boot-warnings"
 }
@@ -1503,126 +2657,85 @@ EOF
     [ "$(get_union_fs)" = overlayfs ]
 }
 
-@test "perchformat formats a blank changes image and mounts it in the same boot" {
-    # shellcheck source=/dev/null
-    . "$LIB"
-    IMAGE="$WORK/minios.dat"
-    dd if=/dev/zero of="$IMAGE" bs=1024 count=1024 2>/dev/null
-    MINIOS_PERCH_FORMAT_MIN_BYTES=1024
-    FS=""
-    cmdline_value() { [ "${1:-}" = perchformat ] && printf '1\n'; }
-    device_tag() { if [ "${2:-}" = TYPE ]; then printf '%s\n' "$FS"; fi; }
-    mke2fs() { printf 'mke2fs %s\n' "$*" >>"$MINIOS_TEST_LOG"; FS=ext4; return 0; }
-    mount() { printf '%s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-
-    run user_image_changes "$WORK/changes" "$IMAGE"
-
-    [ "$status" -eq 0 ]
-    grep -Fq "mke2fs -q -t ext4 -F -m 0 -O ^has_journal -L persistence $IMAGE" "$MINIOS_TEST_LOG"
-    grep -Fqx -- "-o loop,errors=remount-ro $IMAGE $WORK/changes" "$MINIOS_TEST_LOG"
+@test "dynblk explicit multi-terabyte size follows backend limits" {
+    setup_dispatch dynblk ext4 4194304
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+    assert_log "dynblk create $TEST_CHANDIR/1/volume000.db --size 4194304MiB --compression none --format dynblk --execute"
 }
 
-@test "a blank changes image is left alone unless the boot option asked for it" {
-    # shellcheck source=/dev/null
-    . "$LIB"
-    IMAGE="$WORK/minios.dat"
-    : >"$IMAGE"
-    cmdline_value() { :; }
-    device_tag() { :; }
-    mke2fs() { printf 'mke2fs %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    mount() { printf '%s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-
-    run user_image_changes "$WORK/changes" "$IMAGE"
-
-    [ "$status" -ne 0 ]
-    ! grep -q mke2fs "$MINIOS_TEST_LOG"
-    ! grep -q -- '-o loop' "$MINIOS_TEST_LOG"
+@test "VMDK creates split storage and publishes its own session mode" {
+    setup_dispatch vmdk exfat 64
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    perch_state_commit "$WORK/union"
+    assert_log "dynblk create $TEST_CHANDIR/1/volume.vmdk --size 64MiB --compression none --format vmdk --execute"
+    assert_log "mount -o noatime,errors=remount-ro /dev/dynblk7 $TEST_CHANGES"
+    grep -Fqx 'session_mode[1]=vmdk' "$TEST_CHANDIR/session.conf"
+    grep -Fqx 'mode=vmdk' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'dynblk_device=/dev/dynblk7' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    ! grep -Eq '(reclaim|--compact|fstrim)' "$LOG"
 }
 
-@test "perchformat never overwrites an image that already has a filesystem" {
-    # shellcheck source=/dev/null
-    . "$LIB"
-    IMAGE="$WORK/minios.dat"
-    : >"$IMAGE"
-    cmdline_value() { [ "${1:-}" = perchformat ] && printf '1\n'; }
-    device_tag() { if [ "${2:-}" = TYPE ]; then printf 'vfat\n'; fi; }
-    mke2fs() { printf 'mke2fs %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    mount() { printf '%s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-
-    run user_image_changes "$WORK/changes" "$IMAGE"
-
-    [ "$status" -ne 0 ]
-    ! grep -q mke2fs "$MINIOS_TEST_LOG"
+@test "VMDK resumes its descriptor without creating a native container" {
+    setup_dispatch vmdk ext4
+    TEST_SIZE=""
+    mkdir -p "$TEST_CHANDIR/1"
+    : >"$TEST_CHANDIR/1/volume.vmdk"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    assert_log "dynblk load $TEST_CHANDIR/1/volume.vmdk --format vmdk --execute"
+    ! grep -Eq '^dynblk (create|grow) ' "$LOG"
+    ! grep -Fq 'volume000.db' "$LOG"
 }
 
-@test "perchformat creates the Ventoy .dat image named by Ventoy config" {
-    # shellcheck source=/dev/null
-    . "$LIB"
-    VENTOY_MNT="$WORK/ventoy-mnt"
-    mkdir -p "$VENTOY_MNT/ventoy" "$VENTOY_MNT/persistence"
-    dd if=/dev/zero of="$VENTOY_MNT/persistence/minios.dat" bs=1024 count=1024 2>/dev/null
-    printf '%s\n' '{"persistence": [["VTOY_PERSISTENCE", "/ventoy/persistence/minios.dat", []]]}' \
-        >"$VENTOY_MNT/ventoy/ventoy.json"
-    MINIOS_VENTOY_MNT="$VENTOY_MNT"
-    MINIOS_PERCH_FORMAT_MIN_BYTES=1024
-    FS=""
-    cmdline_value() { [ "${1:-}" = perchformat ] && printf '1\n'; }
-    blkid() { case "$*" in *LABEL=Ventoy*) printf '/dev/sdb1\n' ;; esac; }
-    device_tag() { if [ "${2:-}" = TYPE ]; then printf '%s\n' "$FS"; fi; }
-    mke2fs() { printf 'mke2fs %s\n' "$*" >>"$MINIOS_TEST_LOG"; FS=ext4; return 0; }
-    mount() { printf 'mount %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    umount() { printf 'umount %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-
-    run perch_ventoy_dat_image
-
-    [ "$status" -eq 0 ]
-    # run merges stderr, so the formatting notice rides along with the path.
-    [[ "$output" == *"$VENTOY_MNT/persistence/minios.dat"* ]]
-    grep -Fq "mount -o rw /dev/sdb1 $VENTOY_MNT" "$MINIOS_TEST_LOG"
-    grep -Fq "mke2fs -q -t ext4 -F -m 0 -O ^has_journal -L persistence $VENTOY_MNT/persistence/minios.dat" \
-        "$MINIOS_TEST_LOG"
+@test "VMDK metadata cannot create an image over a native DynBlk session" {
+    setup_dispatch vmdk ext4
+    mkdir -p "$TEST_CHANDIR/1"
+    printf '%s' 'existing native image' >"$TEST_CHANDIR/1/volume000.db"
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    ! grep -Eq '^dynblk (create|load|grow) ' "$LOG"
+    [ "$(cat "$TEST_CHANDIR/1/volume000.db")" = 'existing native image' ]
+    [ ! -e "$TEST_CHANDIR/1/volume.vmdk" ]
 }
 
-@test "an already prepared Ventoy .dat is used read-only without formatting" {
-    # shellcheck source=/dev/null
-    . "$LIB"
-    VENTOY_MNT="$WORK/ventoy-mnt"
-    mkdir -p "$VENTOY_MNT/persistence"
-    : >"$VENTOY_MNT/persistence/minios.dat"
-    MINIOS_VENTOY_MNT="$VENTOY_MNT"
-    cmdline_value() { :; }
-    blkid() { case "$*" in *LABEL=Ventoy*) printf '/dev/sdb1\n' ;; esac; }
-    device_tag() { if [ "${2:-}" = LABEL ]; then printf 'persistence\n'; fi; }
-    mke2fs() { printf 'mke2fs %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    mount() { printf 'mount %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    umount() { printf 'umount %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-
-    run perch_ventoy_dat_image
-
-    [ "$status" -eq 0 ]
-    [ "$output" = "$VENTOY_MNT/persistence/minios.dat" ]
-    grep -Fq "mount -o ro /dev/sdb1 $VENTOY_MNT" "$MINIOS_TEST_LOG"
-    ! grep -q mke2fs "$MINIOS_TEST_LOG"
+@test "VMDK cannot publish successful persistence with a missing block device" {
+    setup_dispatch vmdk ext4 64
+    persistent_changes "$TEST_DATA" "$TEST_CHANGES" || true
+    dynblk_device_ready() { return 1; }
+    run perch_state_commit "$WORK/union"
+    grep -Fqx 'boot_level=failed' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
+    grep -Fqx 'dynblk_device=none' "$MINIOS_PERSISTENCE_RUNDIR/boot-state"
 }
 
-@test "a blank Ventoy .dat stays untouched when no menu option asked for it" {
+@test "external-kernel boot displaces the installed active kernel without changing its marker" {
     # shellcheck source=/dev/null
     . "$LIB"
-    VENTOY_MNT="$WORK/ventoy-mnt"
-    mkdir -p "$VENTOY_MNT/persistence"
-    : >"$VENTOY_MNT/persistence/minios.dat"
-    MINIOS_VENTOY_MNT="$VENTOY_MNT"
-    cmdline_value() { :; }
-    blkid() { case "$*" in *LABEL=Ventoy*) printf '/dev/sdb1\n' ;; esac; }
-    device_tag() { :; }
-    mke2fs() { printf 'mke2fs %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    mount() { printf 'mount %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
-    umount() { printf 'umount %s\n' "$*" >>"$MINIOS_TEST_LOG"; return 0; }
+    debug_log() { :; }
+    data="$WORK/mixed-kernel/minios"
+    boot="$data/boot"
+    mkdir -p "$boot"
+    printf '%s\n' installed >"$boot/active-kernel"
 
-    run perch_ventoy_dat_image
+    for version in installed external stale; do
+        : >"$data/01-kernel-$version.sb"
+        : >"$boot/vmlinuz-$version"
+        : >"$boot/initrfs-$version.img"
+    done
+    get_running_kernel() { printf '%s\n' external; }
 
-    [ "$status" -ne 0 ]
-    [ -z "$output" ]
-    ! grep -q mke2fs "$MINIOS_TEST_LOG"
-    grep -Fq "umount $VENTOY_MNT" "$MINIOS_TEST_LOG"
+    setup_running_kernel "$data"
+
+    [ ! -e "$data/01-kernel-installed.sb" ]
+    [ ! -e "$boot/vmlinuz-installed" ]
+    [ ! -e "$boot/initrfs-installed.img" ]
+    [ -f "$data/kernels/installed/01-kernel-installed.sb" ]
+    [ -f "$data/kernels/installed/vmlinuz-installed" ]
+    [ -f "$data/kernels/installed/initrfs-installed.img" ]
+    [ -f "$data/01-kernel-external.sb" ]
+    [ -f "$boot/vmlinuz-external" ]
+    [ -f "$boot/initrfs-external.img" ]
+    [ ! -e "$data/01-kernel-stale.sb" ]
+    [ -f "$data/kernels/stale/01-kernel-stale.sb" ]
+    [ -f "$data/kernels/stale/vmlinuz-stale" ]
+    [ -f "$data/kernels/stale/initrfs-stale.img" ]
+    [ "$(cat "$boot/active-kernel")" = installed ]
 }

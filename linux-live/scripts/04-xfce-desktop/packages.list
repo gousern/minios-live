@@ -3,8 +3,9 @@
 # ========================================
 at-spi2-core
 dbus-x11
-greybird-gtk-theme
+greybird-minios-gtk-theme || greybird-gtk-theme
 gvfs-backends
+gtk-update-icon-cache
 libglib2.0-bin
 libxfce4ui-utils
 libxml2-utils
@@ -17,12 +18,17 @@ minios-thunar-integration
 thunar-volman
 xfce4-appfinder
 xfce4-panel
+xfce4-tasklist-minios-plugin +d=trixie +d=excalibur
+xfce4-showdesktop-minios-plugin +d=trixie +d=excalibur
 xfce4-session
-xfce4-settings
+xfce4-settings -d=trixie -d=excalibur
+!xfce4-settings-minios +d=trixie +d=excalibur
 xfce4-xkb-plugin
 xfconf
-xfdesktop4
-xfwm4
+xfdesktop4 -d=trixie -d=excalibur
+!xfdesktop4-minios +d=trixie +d=excalibur
+xfwm4 -d=trixie -d=excalibur
+xfwm4-gl +d=trixie +d=excalibur
 xmlstarlet
 minios6-artwork
 minios6-wallpapers-flux +{pv=minimum&de=flux}
@@ -30,6 +36,7 @@ minios6-wallpapers-minimum +pv=minimum -de=flux
 minios6-wallpapers-standard +pv=standard
 minios6-wallpapers-toolbox +pv=toolbox
 minios6-wallpapers-ultra +pv=ultra
+matebook-e-cameras +ks=6.12
 
 # ========================================
 # == Minimum Edition (only)             ==
@@ -47,7 +54,7 @@ avahi-daemon -pv=minimum
 blueman -pv=minimum
 engrampa -pv=minimum
 lightdm -pv=minimum
-lightdm-gtk-greeter -pv=minimum
+lightdm-gtk-greeter-minios +d=trixie +d=excalibur -pv=minimum || lightdm-gtk-greeter -pv=minimum
 minios-configurator -pv=minimum
 minios-installer -pv=minimum
 minios-session-manager -pv=minimum
@@ -85,8 +92,11 @@ xfce4-notifyd -pv=minimum
 # ========================================
 # == Toolbox Edition (and above)        ==
 # ========================================
-gtk-update-icon-cache +pv=toolbox +pv=ultra
 menulibre +pv=toolbox +pv=ultra
+onboard +pv=toolbox +pv=ultra
+#libcamera-tools +pv=toolbox +pv=ultra +pv=standard
+#libcamera-ipa +pv=toolbox +pv=ultra +pv=standard
+#libspa-0.2-libcamera +pv=toolbox +pv=ultra +pv=standard
 open-vm-tools-desktop +pv=toolbox +pv=ultra
 virtualbox-guest-x11 +pv=toolbox +pv=ultra +d=trixie +d=excalibur +d=sid
 qt5-gtk2-platformtheme +pv=toolbox +pv=ultra

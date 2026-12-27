@@ -5,6 +5,7 @@ set -o pipefail # exit on pipeline error
 set -u          # treat unset variable as error
 
 . /minioslib
+console_colors
 . /minios_build.conf
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
@@ -12,6 +13,11 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 if ! /condinapt -l "${SCRIPT_DIR}/packages.list" -c "${SCRIPT_DIR}/minios_build.conf" -m "${SCRIPT_DIR}/condinapt.map"; then
     echo "Failed to install packages."
     exit 1
+fi
+
+if pkg_is_installed onboard && { pkg_is_installed lightdm-gtk-greeter-minios || pkg_is_installed lightdm-gtk-greeter; }; then
+    mkdir -p /etc/lightdm/lightdm-gtk-greeter.conf.d
+    printf '[greeter]\nkeyboard=onboard\n' >/etc/lightdm/lightdm-gtk-greeter.conf.d/60-minios-onboard.conf
 fi
 
 # Remove packaged distribution wallpapers while preserving MiniOS packages and rootcopy assets.
@@ -130,16 +136,16 @@ fi
 XML_XSETTINGS=/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
 XML_XFWM4=/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
 
-# Set FontName to "Inter 10"
+# Set FontName to "Inter 9"
 xmlstarlet ed -L \
     -u "//property[@name='FontName']/@type" -v "string" \
-    -i "//property[@name='FontName']" -t attr -n "value" -v "Inter 10" \
+    -i "//property[@name='FontName']" -t attr -n "value" -v "Inter 9" \
     "$XML_XSETTINGS"
 
-# Set MonospaceFontName to "JetBrains Mono 10"
+# Set MonospaceFontName to "JetBrains Mono 9"
 xmlstarlet ed -L \
     -u "//property[@name='MonospaceFontName']/@type" -v "string" \
-    -i "//property[@name='MonospaceFontName']" -t attr -n "value" -v "JetBrains Mono 10" \
+    -i "//property[@name='MonospaceFontName']" -t attr -n "value" -v "JetBrains Mono 9" \
     "$XML_XSETTINGS"
 
 # Enable antialiasing
@@ -153,9 +159,9 @@ xmlstarlet ed -L \
     -u "//property[@name='HintStyle']/@value" -v "hintfull" \
     "$XML_XSETTINGS"
 
-# Replace "Sans Bold 10" with "Inter Bold 10" in xfwm4.xml
+# Replace "Sans Bold 10" with "Inter Bold 9" in xfwm4.xml
 xmlstarlet ed -L \
-    -u "//property[contains(@value,'Sans Bold 10')]/@value" -v "Inter Bold 10" \
+    -u "//property[contains(@value,'Sans Bold 10')]/@value" -v "Inter Bold 9" \
     "$XML_XFWM4"
 
 if pkg_is_installed "xfce4-terminal"; then
@@ -172,7 +178,7 @@ if [ -f /usr/share/applications/nm-connection-editor.desktop ]; then
 fi
 
 if pkg_is_installed "xfce4-whiskermenu-plugin"; then
-    if [ "$DISTRIBUTION" = "buster" ] || [ "$DISTRIBUTION" = "bionic" ]; then
+    if [ ! -f /usr/share/applications/xfce4-web-browser.desktop ] && [ -f /usr/share/applications/exo-web-browser.desktop ]; then
         echo "favorites=exo-terminal-emulator.desktop,exo-file-manager.desktop,exo-mail-reader.desktop,exo-web-browser.desktop" >/etc/skel/.config/xfce4/panel/whiskermenu-1.rc
     else
         echo "favorites=xfce4-terminal-emulator.desktop,xfce4-file-manager.desktop,xfce4-web-browser.desktop,xfce4-mail-reader.desktop" >/etc/skel/.config/xfce4/panel/whiskermenu-1.rc
@@ -359,13 +365,118 @@ else
       <property name="digital-time-format" type="string" value="%R"/>
       <property name="digital-layout" type="uint" value="1"/>
       <property name="timezone" type="string" value=""/>
-      <property name="digital-time-font" type="string" value="Inter Bold 12"/>
+      <property name="digital-time-font" type="string" value="Inter 10"/>
+      <property name="digital-date-font" type="string" value="Inter 8"/>
     </property>
     <property name="plugin-14" type="string" value="showdesktop"/>
   </property>
 </channel>
 
 EOF
+fi
+
+# Debian 13 / Devuan 6: use the MiniOS panel layout and panel plugins.
+# Keep only intentional defaults here; runtime history/known-item lists are not seeded.
+if [ "$DISTRIBUTION" = "trixie" ] || [ "$DISTRIBUTION" = "excalibur" ]; then
+    cat <<'MINIOS_PANEL_XML' >/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+<?xml version="1.0" encoding="UTF-8"?>
+
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=8;x=512;y=752"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="48"/>
+      <property name="background-alpha" type="uint" value="90"/>
+      <property name="mode" type="uint" value="0"/>
+      <property name="enter-opacity" type="uint" value="100"/>
+      <property name="leave-opacity" type="uint" value="100"/>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+        <value type="int" value="5"/>
+        <value type="int" value="6"/>
+        <value type="int" value="7"/>
+        <value type="int" value="8"/>
+        <value type="int" value="9"/>
+        <value type="int" value="10"/>
+        <value type="int" value="11"/>
+        <value type="int" value="12"/>
+        <value type="int" value="13"/>
+      </property>
+      <property name="icon-size" type="uint" value="32"/>
+    </property>
+    <property name="dark-mode" type="bool" value="false"/>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="whiskermenu"/>
+    <property name="plugin-2" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-3" type="string" value="minios-tasklist">
+      <property name="expand" type="bool" value="true"/>
+      <property name="show-handle" type="bool" value="false"/>
+      <property name="flat-buttons" type="bool" value="true"/>
+      <property name="show-labels" type="bool" value="false"/>
+      <property name="grouping" type="uint" value="1"/>
+      <property name="include-all-workspaces" type="bool" value="true"/>
+      <property name="show-wireframes" type="bool" value="false"/>
+      <property name="pinned-apps" type="array">
+        <value type="string" value="thunar.desktop"/>
+        <value type="string" value="xfce4-terminal.desktop"/>
+      </property>
+      <property name="sort-order" type="uint" value="4"/>
+    </property>
+    <property name="plugin-4" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+      <property name="expand" type="bool" value="false"/>
+    </property>
+    <property name="plugin-5" type="string" value="xkb">
+      <property name="display-type" type="uint" value="2"/>
+      <property name="display-name" type="uint" value="1"/>
+      <property name="group-policy" type="uint" value="0"/>
+    </property>
+    <property name="plugin-6" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-7" type="string" value="systray">
+      <property name="icon-size" type="int" value="22"/>
+      <property name="square-icons" type="bool" value="true"/>
+      <property name="hidden-legacy-items" type="array"/>
+      <property name="hide-new-items" type="bool" value="false"/>
+      <property name="single-row" type="bool" value="false"/>
+    </property>
+    <property name="plugin-8" type="string" value="pulseaudio">
+      <property name="enable-keyboard-shortcuts" type="bool" value="true"/>
+    </property>
+    <property name="plugin-9" type="string" value="power-manager-plugin"/>
+    <property name="plugin-10" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-11" type="string" value="clock">
+      <property name="digital-format" type="string" value="%_H:%M"/>
+      <property name="digital-time-format" type="string" value="%R"/>
+      <property name="digital-layout" type="uint" value="1"/>
+      <property name="timezone" type="string" value=""/>
+      <property name="digital-time-font" type="string" value="Inter 10"/>
+      <property name="digital-date-font" type="string" value="Inter 8"/>
+    </property>
+    <property name="plugin-12" type="string" value="separator">
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-13" type="string" value="minios-showdesktop">
+      <property name="show-on-hover" type="bool" value="false"/>
+      <property name="show-icon" type="bool" value="false"/>
+      <property name="strip-style" type="uint" value="0"/>
+    </property>
+  </property>
+</channel>
+MINIOS_PANEL_XML
 fi
 
 if ! pkg_is_installed "xfce4-terminal" >/dev/null 2>&1 && pkg_is_installed "xfce4-screenshooter" >/dev/null 2>&1; then
@@ -588,7 +699,7 @@ if ! pkg_is_installed "xfce4-whiskermenu-plugin"; then
 fi
 
 if [ "$DISTRIBUTION_PROFILE" = "debian" ] && [[ "$DESKTOP_ENVIRONMENT" == *"xfce"* ]]; then
-    if [ "$DISTRIBUTION" = "buster" ]; then
+    if [ ! -f /usr/share/applications/xfce4-web-browser.desktop ] && [ -f /usr/share/applications/exo-web-browser.desktop ]; then
         sed -i "s/exo-open/env XDG_CURRENT_DESKTOP=XFCE exo-open/g" /usr/share/applications/exo-web-browser.desktop
     else
         sed -i "s/exo-open/env XDG_CURRENT_DESKTOP=XFCE exo-open/g" /usr/share/applications/xfce4-web-browser.desktop
@@ -609,6 +720,7 @@ write_xfce4_desktop_xml_modern() {
     local -a MONITORS=(
         Virtual-1 Virtual-2 Virtual1
         eDP eDP-1
+        DSI-1 DSI-2
         HDMI-A-0 HDMI-A-1 HDMI-1 HDMI-2
         DP-1 DP-2 DP-3
         LVDS-1 DVI-I-1 DVI-I-2
@@ -723,11 +835,11 @@ write_xfce4_desktop_xml_legacy() {
 if [ "$PACKAGE_VARIANT" = "ultra" ]; then
     xmlstarlet ed -L \
         -u "//property[@name='ThemeName']/@value" \
-        -v "Greybird-dark" \
+        -v "Greybird-MiniOS-dark" \
         /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
     xmlstarlet ed -L \
         -u "//property[@name='theme']/@value" \
-        -v "Greybird-dark" \
+        -v "Greybird-MiniOS-dark" \
         /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
 fi
 

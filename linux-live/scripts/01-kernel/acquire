@@ -53,7 +53,7 @@ add_repository() {
     INDEX="$(wc -l <"${REPOSITORY_TABLE}")"
     printf 'deb [arch=%s signed-by=%s] %s %s %s\n' \
         "${KERNEL_APT_ARCH}" "${KEYRING}" "${URI}" "${SUITE}" "${COMPONENTS}" >>"${APT_ROOT}/sources.list"
-    printf '%s\t%s\t%s\t%s\n' "${URI}" "${SUITE}" "${COMPONENTS}" "${INDEX}" >>"${REPOSITORY_TABLE}"
+    printf '%s\t%s\t%s\t%s\t%s\n' "${URI}" "${SUITE}" "${COMPONENTS}" "${INDEX}" "${KEYRING}" >>"${REPOSITORY_TABLE}"
 }
 
 configure_repositories() {
@@ -76,7 +76,9 @@ configure_repositories() {
         bullseye | bookworm | trixie)
             add_repository "http://deb.debian.org/debian" "${KERNEL_SOURCE_SUITE}" "main" "${KEYRING}"
             add_repository "http://deb.debian.org/debian" "${KERNEL_SOURCE_SUITE}-updates" "main" "${KEYRING}"
-            add_repository "http://security.debian.org/debian-security" "${KERNEL_SOURCE_SUITE}-security" "main" "${KEYRING}"
+            local security_host=security.debian.org
+            [ "${KERNEL_SOURCE_SUITE}" != bullseye ] || security_host=archive.debian.org
+            add_repository "http://${security_host}/debian-security" "${KERNEL_SOURCE_SUITE}-security" "main" "${KEYRING}"
             ;;
         forky | testing | sid)
             add_repository "http://deb.debian.org/debian" "${KERNEL_SOURCE_SUITE}" "main" "${KEYRING}"
@@ -94,6 +96,29 @@ configure_repositories() {
             "main restricted universe multiverse" "${KEYRING}"
         add_repository "http://security.ubuntu.com/ubuntu" "${KERNEL_SOURCE_SUITE}-security" \
             "main restricted universe multiverse" "${KEYRING}"
+
+        # Import only the authenticated ESM pockets activated for this same
+        # userspace release. Never reuse its credentials for a foreign suite.
+        if [ "${UBUNTU_PRO_REQUIRED:-false}" = true ] &&
+            [ "${KERNEL_SOURCE_SUITE}" = "${DISTRIBUTION:-}" ]; then
+            local POLICY SERVICE POCKET URI ESM_KEY FOUND
+            POLICY="$(LC_ALL=C apt-cache policy)" || fail "Cannot read active ESM repositories"
+            for SERVICE in infra apps; do
+                URI="https://esm.ubuntu.com/${SERVICE}/ubuntu"
+                ESM_KEY="/usr/share/keyrings/ubuntu-pro-esm-${SERVICE}.gpg"
+                FOUND=false
+                for POCKET in security updates; do
+                    if grep -Fq "${URI} ${KERNEL_SOURCE_SUITE}-${SERVICE}-${POCKET}/main " <<<"${POLICY}"; then
+                        [ -r "${ESM_KEY}" ] || fail "ESM archive keyring is unavailable: ${ESM_KEY}"
+                        add_repository "${URI}" "${KERNEL_SOURCE_SUITE}-${SERVICE}-${POCKET}" main "${ESM_KEY}"
+                        FOUND=true
+                    fi
+                done
+                if [ "${FOUND}" = false ]; then
+                    fail "No active ESM ${SERVICE} repository for the ${KERNEL_SOURCE_SUITE} kernel"
+                fi
+            done
+        fi
     fi
 }
 
@@ -113,6 +138,7 @@ apt_options() {
         "-o" "APT::Architectures::=${DISTRIBUTION_ARCH}" \
         "-o" "APT::Architectures::=${KERNEL_APT_ARCH}" \
         "-o" "Acquire::Languages=none" \
+        "-o" "Acquire::Retries=3" \
         "-o" "APT::Install-Recommends=false" \
         "-o" "APT::Install-Suggests=false" \
         "-o" "APT::Sandbox::User=root" \
@@ -214,6 +240,41 @@ use_local_packages() {
     [ "${FOUND}" = true ] || return 1
     KERNEL_UPDATE_POLICY=frozen
     : >"${REPOSITORY_TABLE}"
+}
+
+use_installed_minios_kernel() {
+    local IMAGE NAME VERSION ARCH STATUS DEB
+    local -a IMAGES=()
+
+    if [ "${KERNEL_PROVIDER}" != minios ] || [ "${KERNEL_UPDATE_POLICY}" != frozen ]; then
+        fail "Installed MiniOS kernel metadata requires the minios provider and frozen policy"
+    fi
+    mapfile -t IMAGES < <(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -print | sort)
+    [ "${#IMAGES[@]}" -eq 1 ] || fail "Installed MiniOS kernel must provide exactly one image"
+    IMAGE="${IMAGES[0]##*/vmlinuz-}"
+    NAME="linux-image-${IMAGE}"
+    IFS=$'\t' read -r VERSION ARCH STATUS < <(
+        dpkg-query -W -f='${Version}\t${Architecture}\t${db:Status-Status}\n' "${NAME}"
+    )
+    if [ "${STATUS}" != installed ] || [ "${ARCH}" != "${KERNEL_APT_ARCH}" ]; then
+        fail "Matching installed MiniOS image package is unavailable: ${NAME}"
+    fi
+
+    # The archive provides the original control scripts and package ownership.
+    # Never resolve the moving metapackage again: it may now select another ABI.
+    while IFS= read -r DEB; do
+        if [ "$(dpkg-deb -f "${DEB}" Package)" = "${NAME}" ] &&
+            [ "$(dpkg-deb -f "${DEB}" Version)" = "${VERSION}" ] &&
+            [ "$(dpkg-deb -f "${DEB}" Architecture)" = "${ARCH}" ]; then
+            cp "${DEB}" "${DOWNLOAD_DIR}/"
+            return
+        fi
+    done < <(find /var/cache/apt/archives /rootcopy-install -maxdepth 1 -type f \
+        -name 'linux-image-*.deb' -print 2>/dev/null | sort)
+    (
+        cd "${DOWNLOAD_DIR}"
+        apt-get download "${NAME}:${ARCH}=${VERSION}"
+    )
 }
 
 package_has() {
@@ -517,7 +578,7 @@ keyring_fingerprints_json() {
     local KEYRING="$1"
     local FIRST=true FINGERPRINT
     local GNUPG_HOME="${WORK}/gnupg"
-    mkdir -m 700 "${GNUPG_HOME}"
+    mkdir -p -m 700 "${GNUPG_HOME}"
     printf '['
     while IFS= read -r FINGERPRINT; do
         [[ "${FINGERPRINT}" =~ ^[0-9A-Fa-f]{40,64}$ ]] || continue
@@ -552,34 +613,37 @@ verify_repository_release() {
     if [ -z "${ORIGIN}" ] || [ -z "${LABEL}" ] || [ -z "${CODENAME}" ]; then
         fail "Incomplete release identity for ${URI} ${SUITE}"
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "${URI}" "${SUITE}" "${COMPONENTS}" "${ORIGIN}" "${LABEL}" "${CODENAME}" \
-        "$(sha256sum "${INRELEASE}" | cut -d' ' -f1)" >>"${WORK}/verified-repositories.tsv"
+        "$(sha256sum "${INRELEASE}" | cut -d' ' -f1)" "${KERNEL_KEYRING_NAME}" \
+        "${KERNEL_KEYRING_SHA256}" "${KERNEL_KEYRING_FINGERPRINTS}" >>"${WORK}/verified-repositories.tsv"
 }
 
 write_repository_metadata() {
     local KEYRING SOURCE_KEYRING URI SUITE COMPONENTS INDEX
+    local KERNEL_KEYRING_NAME KERNEL_KEYRING_SHA256 KERNEL_KEYRING_FINGERPRINTS
 
     mkdir -p "${SUPPORT_DIR}/keyrings"
     : >"${WORK}/verified-repositories.tsv"
-    if [ "${KERNEL_SOURCE_FAMILY}" = debian ]; then
-        SOURCE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
-        KEYRING=debian-kernel.gpg
-    else
-        SOURCE_KEYRING=/usr/share/keyrings/ubuntu-archive-keyring.gpg
-        KEYRING=ubuntu-kernel.gpg
-    fi
-    cp "${SOURCE_KEYRING}" "${SUPPORT_DIR}/keyrings/${KEYRING}"
-    while IFS=$'\t' read -r URI SUITE COMPONENTS INDEX; do
+    while IFS=$'\t' read -r URI SUITE COMPONENTS INDEX SOURCE_KEYRING; do
+        case "${SOURCE_KEYRING}" in
+            /usr/share/keyrings/debian-archive-keyring.gpg) KEYRING=debian-kernel.gpg ;;
+            /usr/share/keyrings/ubuntu-archive-keyring.gpg) KEYRING=ubuntu-kernel.gpg ;;
+            /usr/share/keyrings/ubuntu-pro-esm-infra.gpg | /usr/share/keyrings/ubuntu-pro-esm-apps.gpg)
+                KEYRING="${SOURCE_KEYRING##*/}" ;;
+            *) fail "Unsupported kernel repository signing key: ${SOURCE_KEYRING}" ;;
+        esac
+        cp "${SOURCE_KEYRING}" "${SUPPORT_DIR}/keyrings/${KEYRING}"
+        KERNEL_KEYRING_NAME="${KEYRING}"
+        KERNEL_KEYRING_SHA256="$(sha256sum "${SUPPORT_DIR}/keyrings/${KEYRING}" | cut -d' ' -f1)"
+        KERNEL_KEYRING_FINGERPRINTS="$(keyring_fingerprints_json "${SOURCE_KEYRING}")"
         verify_repository_release "${URI}" "${SUITE}" "${COMPONENTS}" "${INDEX}" "${SOURCE_KEYRING}"
     done <"${REPOSITORY_TABLE}"
-    KERNEL_KEYRING_NAME="${KEYRING}"
-    KERNEL_KEYRING_SHA256="$(sha256sum "${SUPPORT_DIR}/keyrings/${KEYRING}" | cut -d' ' -f1)"
-    KERNEL_KEYRING_FINGERPRINTS="$(keyring_fingerprints_json "${SOURCE_KEYRING}")"
 }
 
 write_manifest() {
     local FIRST URI SUITE COMPONENTS ORIGIN LABEL CODENAME INRELEASE FRAGMENT COMPONENT
+    local KERNEL_KEYRING_NAME KERNEL_KEYRING_SHA256 KERNEL_KEYRING_FINGERPRINTS
 
     {
         printf '{\n  "format": 1,\n  "install_policy": "register-materialized-payload",\n'
@@ -597,7 +661,7 @@ write_manifest() {
         printf '  "repositories": ['
         FIRST=true
         if [ "${KERNEL_UPDATE_POLICY}" = track ]; then
-            while IFS=$'\t' read -r URI SUITE COMPONENTS ORIGIN LABEL CODENAME INRELEASE; do
+            while IFS=$'\t' read -r URI SUITE COMPONENTS ORIGIN LABEL CODENAME INRELEASE KERNEL_KEYRING_NAME KERNEL_KEYRING_SHA256 KERNEL_KEYRING_FINGERPRINTS; do
                 [ "${FIRST}" = true ] || printf ','
                 FIRST=false
                 printf '\n    {"family":"%s","uris":["' "${KERNEL_SOURCE_FAMILY}"
@@ -660,7 +724,12 @@ main() {
     require_commands
     mkdir -p "${CACHE_DIR}" "${DOWNLOAD_DIR}" "${APT_ROOT}"
     rm -rf "${SUPPORT_DIR}"
-    if ! use_local_packages; then
+    if [ "${1:-}" = --installed-minios ]; then
+        information "Collecting the exact installed MiniOS kernel archive"
+        use_installed_minios_kernel
+    elif [ "$#" -ne 0 ]; then
+        fail "Unknown kernel acquisition mode: $*"
+    elif ! use_local_packages; then
         information "Configuring isolated kernel repositories"
         configure_repositories
         information "Resolving and downloading the kernel package closure"

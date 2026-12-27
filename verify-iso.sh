@@ -120,20 +120,20 @@ else
   echo "  [FAIL] 镜像里没有 home/live 条目"; fail=$((fail+1))
 fi
 
-echo "-- GRUB/SYSLINUX 启动菜单 (AUFS + OverlayFS 双入口) --"
+echo "-- GRUB/SYSLINUX 启动菜单 (上游6.0: 不写死 union=, 启动时自动判定; 多语 + F1/F2 导航) --"
 GB="$WORK/iso/minios/boot/grub/main.cfg"
 SB="$WORK/iso/minios/boot/syslinux"
 if [ -f "$GB" ]; then
-  chk "main.cfg 含 union=aufs 菜单项" grep -q 'union=aufs' "$GB"
-  chk "main.cfg 含 union=overlayfs 子菜单" bash -c "grep -q 'submenu.*OverlayFS' '$GB' && grep -q 'union=overlayfs' '$GB'"
-  chk "main.cfg 含 persistence image 创建项 (aufs+overlayfs 各一)" bash -c "[ \$(grep -c 'perchformat=1' '$GB') -eq 2 ]"
+  # 上游把 union= 从菜单拿掉，交给 livekitlib 的 get_union_fs 在启动时判定
+  chk "main.cfg 不硬编码 union=" bash -c "! grep -q 'union=' '$GB'"
+  chk "main.cfg 新会话用 perchdir=setup" grep -q 'perchdir=setup' "$GB"
+  chk "main.cfg 引入 navigation.cfg (F1/F2 导航)" grep -q 'navigation.cfg' "$GB"
 else echo "  [FAIL] grub main.cfg 不在 ISO 里"; fail=$((fail+1)); fi
 if [ -d "$SB/lang" ]; then
-  NL=$(find "$SB/lang" -name '*.cfg' ! -name '*-overlayfs.cfg' | wc -l)
-  NO=$(find "$SB/lang" -name '*-overlayfs.cfg' | wc -l)
-  chk "每个语种都有 overlayfs 双生菜单 ($NL/$NO)" test "$NL" -eq "$NO"
-  chk "syslinux en_US.cfg 含 union=aufs" grep -q 'union=aufs' "$SB/lang/en_US.cfg"
-  chk "syslinux en_US-overlayfs.cfg 含 union=overlayfs" grep -q 'union=overlayfs' "$SB/lang/en_US-overlayfs.cfg"
+  # 本地不再生成 overlayfs 双生菜单，由启动时的 get_union_fs 决定
+  chk "syslinux 无 *-overlayfs.cfg 双生菜单" bash -c "[ \$(find '$SB/lang' -name '*-overlayfs.cfg' | wc -l) -eq 0 ]"
+  chk "syslinux en_US.cfg 不硬编码 union=" bash -c "! grep -q 'union=' '$SB/lang/en_US.cfg'"
+  chk "syslinux 新会话用 perchdir=setup" grep -q 'perchdir=setup' "$SB/lang/en_US.cfg"
 else echo "  [FAIL] syslinux lang 目录不在 ISO 里"; fail=$((fail+1)); fi
 
 echo "-- mise: 二进制 + 配置 + 工具烘焙 --"

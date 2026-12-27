@@ -50,18 +50,12 @@
 [submodule "submodules/minios-kernel-manager"]
 	path = submodules/minios-kernel-manager
 	url = https://github.com/minios-linux/minios-kernel-manager.git
-[submodule "submodules/dynfilefs-app"]
-	path = submodules/dynfilefs-app
-	url = https://github.com/minios-linux/dynfilefs-app.git
 [submodule "submodules/minios-session-manager"]
 	path = submodules/minios-session-manager
 	url = https://github.com/minios-linux/minios-session-manager
 [submodule "submodules/flux.minios.dev"]
 	path = submodules/flux.minios.dev
 	url = https://github.com/minios-linux/flux.minios.dev
-[submodule "submodules/minios-dracut"]
-	path = submodules/minios-dracut
-	url = https://github.com/minios-linux/minios-dracut
 [submodule "submodules/ncurses-menu-app"]
 	path = submodules/ncurses-menu-app
 	url = https://github.com/minios-linux/ncurses-menu-app
@@ -74,9 +68,9 @@
 [submodule "submodules/lokit"]
 	path = submodules/lokit
 	url = https://github.com/minios-linux/lokit
-[submodule "submodules/dynblk"]
-	path = submodules/dynblk
-	url = https://github.com/minios-linux/dynblk.git
+[submodule "submodules/dynfilefs"]
+	path = submodules/dynfilefs
+	url = https://github.com/minios-linux/dynfilefs.git
 	branch = master
 [submodule "submodules/minios-artwork"]
 	path = submodules/minios-artwork
@@ -136,3 +130,83 @@
 [submodule "submodules/minios-thunar-integration"]
 	path = submodules/minios-thunar-integration
 	url = https://github.com/minios-linux/minios-thunar-integration.git
+[submodule "submodules/fluxbox-flux"]
+	path = submodules/fluxbox-flux
+	url = https://github.com/minios-linux/fluxbox-flux.git
+[submodule "submodules/dynblk"]
+	path = submodules/dynblk
+	url = https://github.com/minios-linux/dynblk.git
+	branch = master
+[submodule "submodules/xfwm4-gl"]
+	path = submodules/xfwm4-gl
+	url = https://github.com/minios-linux/xfwm4-gl.git
+	branch = main
+[submodule "submodules/macbook-charge-limit"]
+	path = submodules/macbook-charge-limit
+	url = https://github.com/minios-linux/macbook-charge-limit.git
+	branch = master
+[submodule "submodules/greybird-minios"]
+	path = submodules/greybird-minios
+	url = https://github.com/minios-linux/greybird-minios.git
+	branch = master
+[submodule "submodules/fonts-inter-minimal"]
+	path = submodules/fonts-inter-minimal
+	url = https://github.com/minios-linux/fonts-inter-minimal.git
+	branch = master
+[submodule "submodules/fonts-jetbrains-mono-minimal"]
+	path = submodules/fonts-jetbrains-mono-minimal
+	url = https://github.com/minios-linux/fonts-jetbrains-mono-minimal.git
+	branch = master
+[submodule "submodules/xfce4-minios-tasklist-plugin"]
+	path = submodules/xfce4-tasklist-minios-plugin
+	url = https://github.com/minios-linux/xfce4-minios-tasklist-plugin.git
+	branch = master
+[submodule "submodules/xfce4-minios-showdesktop-plugin"]
+	path = submodules/xfce4-showdesktop-minios-plugin
+	url = https://github.com/minios-linux/xfce4-minios-showdesktop-plugin.git
+	branch = master
+[submodule "submodules/opendrop-rs"]
+	path = submodules/opendrop-rs
+	url = https://github.com/minios-linux/opendrop-rs.git
+	branch = main
+[submodule "submodules/xfdesktop-minios"]
+	path = submodules/xfdesktop-minios
+	url = https://github.com/minios-linux/xfdesktop-minios.git
+	branch = minios
+[submodule "submodules/xfce4-settings-minios"]
+	path = submodules/xfce4-settings-minios
+	url = https://github.com/minios-linux/xfce4-settings-minios.git
+	branch = master
+[submodule "submodules/matebook-e-dsi"]
+	path = submodules/matebook-e-dsi
+	url = https://github.com/minios-linux/matebook-e-dsi.git
+	branch = 6.12
+[submodule "submodules/matebook-e-cameras"]
+	path = submodules/matebook-e-cameras
+	url = https://github.com/minios-linux/matebook-e-cameras.git
+	branch = master
+[submodule "submodules/libfm-flux"]
+	path = submodules/libfm-flux
+	url = https://github.com/minios-linux/libfm-flux.git
+	branch = minios-1.4.0
+
+[submodule "submodules/pcmanfm-flux"]
+	path = submodules/pcmanfm-flux
+	url = https://github.com/minios-linux/pcmanfm-flux.git
+	branch = minios-1.4.0
+[submodule "submodules/picom-flux"]
+	path = submodules/picom-flux
+	url = https://github.com/minios-linux/picom-flux.git
+	branch = minios-12.5
+[submodule "submodules/alsa-utils"]
+	path = submodules/alsa-utils
+	url = https://github.com/minios-linux/alsa-utils.git
+	branch = minios-trixie
+[submodule "submodules/lightdm-gtk-greeter"]
+	path = submodules/lightdm-gtk-greeter-minios
+	url = https://github.com/minios-linux/lightdm-gtk-greeter-minios.git
+	branch = minios/trixie
+[submodule "submodules/libpciaccess"]
+	path = submodules/libpciaccess
+	url = https://github.com/minios-linux/libpciaccess.git
+	branch = master

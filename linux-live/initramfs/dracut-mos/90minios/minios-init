@@ -50,14 +50,19 @@ init_blkid_cache
 # find data dir with filesystem bundles
 DATA="$(find_data 45 "$DATAMNT")"
 check_data_found "$DATA"
+find_perch_data "$DATA"
 debug_shell
 
 # copy to RAM if needed
-DATA="$(copy_to_ram "$DATA" "$CHANGES")"
+DATA="$(copy_to_ram "$DATA" "$CHANGES")" || fatal "Cannot copy system data to RAM"
+# Record the live data directory used after boot, including the RAM copy if selected.
+(umask 022; runtime_data_path "$DATA" >/minios-data-path) || fatal "Cannot publish MiniOS data path"
 debug_shell
 
 # setup persistent changes, if possible
 persistent_changes "$DATA" "$CHANGES"
+CHANGES="${MINIOS_VENTOY_RAM_CHANGES:-$CHANGES}"
+[ -n "$(toram_mode)" ] || find_perch_data "$DATA"
 debug_shell
 
 # setup running kernel files
@@ -65,21 +70,18 @@ setup_running_kernel "$DATA"
 debug_shell
 
 # mount bundles
-mount_bundles "$DATA" "$BUNDLES"
+bind_perch_bundles "$DATA" || fatal "Cannot prepare external bundles"
+mount_bundles "$DATA" "$BUNDLES" || fatal "Cannot mount system bundles"
 debug_shell
 
 # init overlayfs union, or setup aufs union
 init_union "$CHANGES" "$UNION" "$BUNDLES" ||
     fatal "Cannot construct the root union"
 
-# add data to aufs union. AUFS keeps its historical best-effort behavior: try
-# every branch, but never publish successful persistence authority for an
-# incomplete union.
-union_append_bundles "$BUNDLES" "$UNION" ||
-    perch_state_abort "Cannot complete the root union; continuing with available bundles."
-publish_union_branch_inventory "$CHANGES" "$BUNDLES" || fatal "Cannot publish union branch inventory"
-normalize_module_whiteouts "$UNION" || fatal "Cannot normalize module whiteouts"
-perch_state_commit "$UNION" || true
+# add data to aufs union and verify the writable layer
+complete_union "${MINIOS_VENTOY_RAM_CHANGES:-$CHANGES}" "$UNION" "$BUNDLES" ||
+    fatal "Cannot complete the root union"
+CHANGES="${MINIOS_VENTOY_RAM_CHANGES:-$CHANGES}"
 debug_shell
 
 # rootcopy
@@ -108,6 +110,6 @@ if [ "$TIMING_ENABLED" ] && [ -r /proc/uptime ]; then
 fi
 
 prepare_initramfs_dracut "$UNION"
-boot_console_mirror_stop
+boot_console_mirror_stop "$UNION"
 
 # The union is ready - dracut will handle the final switch_root
