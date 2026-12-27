@@ -85,14 +85,14 @@ jobs:
     # CI 验证用的 tag（如 ci-*）只跑 build + verify，不产生 release。
     if: startsWith(github.event.inputs.tag, 'v')
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: ./artifacts
-
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag }}
           persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
 
       - name: Upload Release Assets
         env:
