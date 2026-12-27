@@ -89,6 +89,11 @@ jobs:
         with:
           path: ./artifacts
 
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag }}
+          persist-credentials: false
+
       - name: Upload Release Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

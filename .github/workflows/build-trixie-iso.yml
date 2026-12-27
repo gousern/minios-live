@@ -69,6 +69,11 @@ jobs:
         with:
           name: minios-trixie-${{ inputs.desktop }}-${{ inputs.variant }}-${{ inputs.arch }}
           path: artifacts
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
