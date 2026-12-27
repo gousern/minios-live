@@ -81,6 +81,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    # 只有真正的 release tag (v*) 才发布 GitHub Release；
+    # CI 验证用的 tag（如 ci-*）只跑 build + verify，不产生 release。
+    if: startsWith(github.event.inputs.tag, 'v')
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -89,6 +92,21 @@ jobs:
       - name: Set Release Tag Name
         id: set_tag
         run: echo "tag_name=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
+
+      - name: Check GitHub release asset size limit
+        # GitHub release asset 上限 2 GiB，超限会在上传时以 HTTP 422 失败；
+        # 提前用明确的错误信息拦下，而不是等 uploads.github.com 报 422。
+        run: |
+          limit=2147483648
+          for f in ./artifacts/*/*.iso; do
+            [ -e "$f" ] || continue
+            size=$(stat -c%s "$f")
+            echo "$(basename "$f"): $size bytes (limit $limit)"
+            if [ "$size" -ge "$limit" ]; then
+              echo "::error::$(basename "$f") is ${size} bytes, over GitHub's 2 GiB release-asset limit. Shrink the ISO (content/compression) or publish it outside GitHub Releases."
+              exit 1
+            fi
+          done
 
       - name: Create or Update Release
         env:
