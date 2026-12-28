@@ -70,6 +70,23 @@ if [ -f /home/live/.mise.toml ]; then
     fi
     (cd /home/live && HOME=/home/live /usr/local/bin/mise install) \
         || echo "WARNING: mise tool bake failed"
+
+    # Drop the download/build caches that mise, npm and pip leave behind:
+    # they are pure bloat inside the image and are rebuilt on demand.
+    # mise prune keeps only the versions the project actually uses.
+    (cd /home/live && HOME=/home/live /usr/local/bin/mise prune) \
+        || echo "WARNING: mise prune failed"
+    (cd /home/live && HOME=/home/live /usr/local/bin/mise cache clean) \
+        || echo "WARNING: mise cache clean failed"
+    rm -rf /home/live/.cache/pip /home/live/.cache/uv /home/live/.npm \
+        /home/live/.cache/mise \
+        /home/live/.local/share/mise/.cache \
+        /home/live/.local/share/mise/installs/*/lib/node_modules/npm/cache \
+        /home/live/.local/share/mise/installs/*/.npm \
+        /home/live/.local/share/mise/installs/*/.cache \
+        2>/dev/null || true
+    find /home/live/.local/share/mise/installs -name '__pycache__' -type d \
+        -prune -exec rm -rf {} + 2>/dev/null || true
 else
     echo "WARNING: /home/live/.mise.toml not found; skipping mise tool bake"
 fi

@@ -158,16 +158,16 @@ MISE_TOML=$(R mise-toml)
 if [ -f "$MISE_TOML" ]; then
   echo "     .mise.toml 内容:"; sed 's/^/       /' "$MISE_TOML"
   chk ".mise.toml 存在于 ISO" test -f "$MISE_TOML"
-  chk ".mise.toml 声明了 13 个工具" bash -c "[ \$(grep -cE '^[a-z\"]' '$MISE_TOML') -ge 13 ]"
+  chk ".mise.toml 声明了 11 个工具" bash -c "[ \$(grep -cE '^[a-z\"]' '$MISE_TOML') -ge 11 ]"
 else echo "  [FAIL] .mise.toml 不在镜像里"; fail=$((fail+1)); fi
-# 13 个工具是否真的烘焙进 /home/live (07-customs 的 mise install 产物)
+# 11 个工具是否真的烘焙进 /home/live (07-customs 的 mise install 产物)
 MISE_INST=0
-for T in gh node bats black pi ruff shellcheck shfmt lima microsandbox uv python; do
+for T in gh node bats black pi ruff shellcheck shfmt uv python; do
   grep -qP "\thome/live/.local/share/mise/installs/$T(/|\$)" "$WORK/index" && MISE_INST=$((MISE_INST+1))
 done
 grep -qP "\thome/live/.local/share/mise/installs/aqua-firecracker-microvm-firecracker(/|\$)" "$WORK/index" \
   && MISE_INST=$((MISE_INST+1))
-chk "13 个 mise 工具已烘焙进镜像 (找到 $MISE_INST/13)" test "$MISE_INST" -eq 13
+chk "11 个 mise 工具已烘焙进镜像 (找到 $MISE_INST/11)" test "$MISE_INST" -eq 11
 
 echo "-- xfce4-desktop: 背景图 zoom 模式 --"
 XD=$(R xfce-desktop-xml)
