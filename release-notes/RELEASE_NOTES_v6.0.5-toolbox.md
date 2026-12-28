@@ -61,12 +61,24 @@ with the toolbox variant and the local build/runtime customizations from the
 - The release was **not** boot-tested inside CI; boot behaviour was verified
   on the built image separately.
 
-## Known limitation
+## Size
 
-GitHub 单个 release asset 上限 2 GiB，当前 ISO 约 2.25 GiB。`upload-release-assets.sh`
-会自动把超限的 ISO 拆成 `<file>.part.NN` 并附上 `REASSEMBLY.txt`，用户用
-`cat *.part.* > *.iso` 还原即可（校验配合同名 `.sha256`）。如想回到单文件，
-需要把 ISO 内容再压缩或精简到 2 GiB 以下（目前还没定位哪个模組拉大了約 277 MB）。
+After trimming the toolbox edition the ISO is **1,827,671,145 bytes (1.70 GiB)**,
+under GitHub's 2 GiB release-asset limit, so the asset is published as a single
+`.iso` plus `.sha256`. The split path in `upload-release-assets.sh` stays in
+place as a safety net for future builds that grow past the limit.
+
+What was cut to get there (from 2.25 GiB):
+
+- `codium`, `wireshark`, `veracrypt`, `rescuezilla`, `remmina` (+ rdp/vnc
+  plugins) dropped from `05-apps`; the now-missing `wireshark` group was also
+  removed from `LIVE_USER_DEFAULT_GROUPS`.
+- `lima` and `microsandbox` no longer baked by `mise` (11 tools instead of 13).
+- `mise prune` + `mise cache clean` after the bake, plus pip/uv/npm caches,
+  the mise download cache and `__pycache__` trees removed from `/home/live`.
+
+Kernel headers, the WiFi DKMS / aufs-ng / apfs-dkms modules and the offline
+fonts are untouched — they are required for the rigid toolbox behaviour.
 
 Why: the merge had to keep the rigid toolbox requirements (WiFi DKMS,
 aufs-ng/macOS filesystem DKMS, Firefox fonts) working after switching to
