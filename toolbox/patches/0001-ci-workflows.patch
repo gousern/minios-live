@@ -1,0 +1,421 @@
+diff --git a/.github/workflows/build-trixie-iso.yml b/.github/workflows/build-trixie-iso.yml
+index 1ea8874a..fdac6392 100644
+--- a/.github/workflows/build-trixie-iso.yml
++++ b/.github/workflows/build-trixie-iso.yml
+@@ -65,6 +65,11 @@ jobs:
+     permissions:
+       contents: write
+     steps:
++      - uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.tag }}
++          persist-credentials: false
++
+       - uses: actions/download-artifact@v4
+         with:
+           name: minios-trixie-${{ inputs.desktop }}-${{ inputs.variant }}-${{ inputs.arch }}
+@@ -73,4 +78,4 @@ jobs:
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           TAG: ${{ inputs.tag }}
+-        run: gh release upload "$TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
++        run: bash .github/scripts/upload-release-assets.sh "$TAG" "$GITHUB_REPOSITORY" artifacts
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 0169bde9..c88f437b 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -1,4 +1,4 @@
+-name: Create Release and Build ISOs
++name: Create Release and Trigger Workflows
+ 
+ on:
+   push:
+@@ -7,44 +7,73 @@ on:
+ 
+ permissions:
+   contents: write
++  actions: write
+ 
+ jobs:
+   release:
+     runs-on: ubuntu-latest
++    outputs:
++      tag_name: ${{ steps.set_tag.outputs.tag_name }}
+     steps:
+-      - uses: actions/checkout@v4
++      - name: Checkout code
++        uses: actions/checkout@v4
++
++      - name: Set Release Tag Name
++        id: set_tag
++        run: echo "tag_name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
++
++      - name: Read Release Notes
++        id: release_notes
++        run: |
++          TAG_NAME="${GITHUB_REF#refs/tags/}"
++          NOTES_FILE="release-notes/RELEASE_NOTES_${TAG_NAME}.md"
++
++          if [ -f "$NOTES_FILE" ]; then
++            echo "notes_file=$NOTES_FILE" >> $GITHUB_OUTPUT
++            echo "found=true" >> $GITHUB_OUTPUT
++          else
++            echo "found=false" >> $GITHUB_OUTPUT
++            echo "Release notes file not found: $NOTES_FILE"
++          fi
++
+       - name: Create Release
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+         run: |
+-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+-            echo "Release $GITHUB_REF_NAME already exists."
+-            exit 0
+-          fi
+-          notes="release-notes/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+-          if [[ -f "$notes" ]]; then
+-            args=(--notes-file "$notes")
++          repo=${{ github.repository }}
++          tag_name=${{ steps.set_tag.outputs.tag_name }}
++
++          if gh release view "$tag_name" --repo "$repo" >/dev/null 2>&1; then
++            echo "Release $tag_name already exists, skipping creation."
++          elif [ "${{ steps.release_notes.outputs.found }}" = "true" ]; then
++            gh release create "$tag_name" \
++              --title "Release $tag_name" \
++              --notes-file "${{ steps.release_notes.outputs.notes_file }}" \
++              --repo "$repo"
+           else
+-            args=(--notes "Release for $GITHUB_REF_NAME")
++            gh release create "$tag_name" \
++              --title "Release $tag_name" \
++              --notes "Release notes for $tag_name" \
++              --repo "$repo"
+           fi
+-          gh release create "$GITHUB_REF_NAME" --title "Release $GITHUB_REF_NAME" "${args[@]}" --repo "$GITHUB_REPOSITORY"
+ 
+-  build:
++  trigger_workflows:
+     needs: release
+-    name: trixie-${{ matrix.desktop }}-${{ matrix.variant }}-${{ matrix.arch }}
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        include:
+-          - { desktop: flux, variant: minimum, arch: amd64 }
+-          - { desktop: flux, variant: minimum, arch: i386 }
+-          - { desktop: xfce, variant: standard, arch: amd64 }
+-          - { desktop: xfce, variant: standard, arch: i386 }
+-          - { desktop: xfce, variant: toolbox, arch: amd64 }
+-          - { desktop: xfce, variant: ultra, arch: amd64 }
+-    uses: ./.github/workflows/build-trixie-iso.yml
+-    with:
+-      tag: ${{ github.ref_name }}
+-      desktop: ${{ matrix.desktop }}
+-      variant: ${{ matrix.variant }}
+-      arch: ${{ matrix.arch }}
++    runs-on: ubuntu-latest
++    steps:
++      - name: Trigger trixie-xfce-toolbox-amd64
++        uses: actions/github-script@v7
++        with:
++          github-token: ${{ secrets.GITHUB_TOKEN }}
++          script: |
++            await github.rest.actions.createWorkflowDispatch({
++              owner: context.repo.owner,
++              repo: context.repo.repo,
++              workflow_id: 'trixie-xfce-toolbox-amd64.yml',
++              // 用触发本 workflow 的 ref（release tag），而不是写死的 master：
++              // 合并后的 workflow/上传脚本必须来自发布所用的那个 ref。
++              ref: '${{ github.ref }}',
++              inputs: {
++                tag: '${{ needs.release.outputs.tag_name }}'
++              }
++            })
+diff --git a/.github/workflows/trixie-xfce-standard-amd64.yml b/.github/workflows/trixie-xfce-standard-amd64.yml
+index a0651d19..4351701d 100644
+--- a/.github/workflows/trixie-xfce-standard-amd64.yml
++++ b/.github/workflows/trixie-xfce-standard-amd64.yml
+@@ -4,17 +4,71 @@ on:
+   workflow_dispatch:
+     inputs:
+       tag:
+-        description: Release tag
++        description: 'Release tag'
+         required: true
+-        type: string
+ 
+ jobs:
+   build:
+-    permissions:
+-      contents: write
+-    uses: ./.github/workflows/build-trixie-iso.yml
+-    with:
+-      tag: ${{ inputs.tag }}
+-      desktop: xfce
+-      variant: standard
+-      arch: amd64
++    runs-on: ubuntu-latest
++    steps:
++    - name: Clone minios-live Repository
++      run: |
++        git clone --depth 1 --branch ${{ github.event.inputs.tag }} ${{ github.server_url }}/${{ github.repository }}.git
++        cd minios-live
++
++    - name: Enable MiniOS repository (host build tools)
++      run: |
++        # build.conf 預設 DECOMPOSE_DPKG_STATUS=true，構建前 require_host_dpkg_state
++        # 需要本機 minios-dpkg-state；上游 build-trixie-iso.yml 同樣假設此 repo 可用
++        sudo install -d -m 0755 /etc/apt/keyrings
++        sudo curl -fsSL -o /etc/apt/keyrings/minios-linux.asc http://deb.minios.dev/minios-linux.asc
++        echo "deb [signed-by=/etc/apt/keyrings/minios-linux.asc] http://deb.minios.dev/debian/ generic main contrib non-free" | sudo tee /etc/apt/sources.list.d/minios.list >/dev/null
++
++    - name: Install dependencies
++      run: |
++        sudo apt-get update
++        sudo apt-get install -y \
++          sudo binutils debootstrap squashfs-tools xz-utils lz4 zstd \
++          xorriso mtools rsync grub-common gettext \
++          dosfstools curl \
++          jq file python3 xmlstarlet minios-dpkg-state
++
++    - name: Run build - Debian 13 XFCE Standard amd64
++      run: |
++        cd minios-live
++        echo "Starting build for Debian 13 XFCE Standard amd64..."
++        # Extract version from tag (remove 'v' prefix if present)
++        RELEASE_VERSION="${{ github.event.inputs.tag }}"
++        RELEASE_VERSION="${RELEASE_VERSION#v}"
++        export RELEASE_VERSION
++        echo "Building with RELEASE_VERSION: $RELEASE_VERSION"
++        sudo -E ./minios-cmd -d trixie -a amd64 -de xfce -pv standard -dkms -kl -ib dracut
++        sudo mkdir -p build/output/trixie-xfce-standard-amd64
++        sudo mv build/iso/*.iso build/output/trixie-xfce-standard-amd64/
++        sudo mv build/iso/*.sha256 build/output/trixie-xfce-standard-amd64/ || true
++        echo "Build completed for Debian 13 XFCE Standard amd64."
++
++    - name: Archive build output - Debian 13 XFCE Standard amd64
++      uses: actions/upload-artifact@v4
++      with:
++        name: minios-trixie-xfce-standard-amd64
++        path: minios-live/build/output/trixie-xfce-standard-amd64
++
++  release:
++    needs: build
++    runs-on: ubuntu-latest
++    if: startsWith(github.event.inputs.tag, 'v')
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          ref: ${{ github.event.inputs.tag }}
++          persist-credentials: false
++
++      - uses: actions/download-artifact@v4
++        with:
++          path: ./artifacts
++
++      - name: Upload Release Assets
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: bash .github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts
+\ No newline at end of file
+diff --git a/.github/workflows/trixie-xfce-toolbox-amd64.yml b/.github/workflows/trixie-xfce-toolbox-amd64.yml
+index 5f12f611..6df272ca 100644
+--- a/.github/workflows/trixie-xfce-toolbox-amd64.yml
++++ b/.github/workflows/trixie-xfce-toolbox-amd64.yml
+@@ -4,17 +4,98 @@ on:
+   workflow_dispatch:
+     inputs:
+       tag:
+-        description: Release tag
++        description: 'Release tag'
+         required: true
+-        type: string
++
++permissions:
++  contents: write
+ 
+ jobs:
+   build:
+-    permissions:
+-      contents: write
+-    uses: ./.github/workflows/build-trixie-iso.yml
+-    with:
+-      tag: ${{ inputs.tag }}
+-      desktop: xfce
+-      variant: toolbox
+-      arch: amd64
++    runs-on: ubuntu-latest
++    steps:
++    - name: Clone minios-live Repository
++      env:
++        REF: ${{ github.event.inputs.tag }}
++      run: |
++        repo="${{ github.server_url }}/${{ github.repository }}.git"
++        if ! git ls-remote --exit-code "$repo" "refs/heads/$REF" "refs/tags/$REF" >/dev/null; then
++          echo "::error::Ref '$REF' does not exist in ${{ github.repository }}. Push the tag first: git tag '$REF' && git push origin '$REF'"
++          echo "Available tags:"
++          git ls-remote --tags "$repo" | awk -F/ '{print $NF}' | grep -v '\^{}' | sort -V | tail -n 15
++          exit 1
++        fi
++        git clone --depth 1 --branch "$REF" "$repo"
++        git -C minios-live log -1 --oneline
++
++    - name: Enable MiniOS repository (host build tools)
++      run: |
++        # build.conf 預設 DECOMPOSE_DPKG_STATUS=true，構建前 require_host_dpkg_state
++        # 需要本機 minios-dpkg-state；上游 build-trixie-iso.yml 同樣假設此 repo 可用
++        sudo install -d -m 0755 /etc/apt/keyrings
++        sudo curl -fsSL -o /etc/apt/keyrings/minios-linux.asc http://deb.minios.dev/minios-linux.asc
++        echo "deb [signed-by=/etc/apt/keyrings/minios-linux.asc] http://deb.minios.dev/debian/ generic main contrib non-free" | sudo tee /etc/apt/sources.list.d/minios.list >/dev/null
++
++    - name: Install dependencies
++      run: |
++        sudo apt-get update
++        sudo apt-get install -y \
++          sudo binutils debootstrap squashfs-tools xz-utils lz4 zstd \
++          xorriso mtools rsync grub-common gettext \
++          dosfstools curl \
++          jq file python3 xmlstarlet minios-dpkg-state
++
++    - name: Run build - Debian 13 XFCE Toolbox amd64
++      run: |
++        cd minios-live
++        echo "Starting build for Debian 13 XFCE Toolbox amd64"
++        
++        # Extract version from tag (remove 'v' prefix if present)
++        RELEASE_VERSION="${{ github.event.inputs.tag }}"
++        RELEASE_VERSION="${RELEASE_VERSION#v}"
++        export RELEASE_VERSION
++        echo "Building with RELEASE_VERSION: $RELEASE_VERSION"
++        
++        sudo -E ./minios-cmd -d trixie -a amd64 -de xfce -pv toolbox -dkms -kl -ib dracut
++        
++        echo "Build completed!"
++        sudo mkdir -p build/output/trixie-xfce-toolbox-amd64
++        sudo mv build/iso/*.iso build/output/trixie-xfce-toolbox-amd64/
++        sudo mv build/iso/*.sha256 build/output/trixie-xfce-toolbox-amd64/ || true
++
++    - name: Verify ISO contents
++      run: |
++        set -o pipefail
++        cd minios-live || exit 1
++        chmod +x verify-iso.sh
++        ISO=$(ls build/output/trixie-xfce-toolbox-amd64/*.iso | head -1)
++        echo "verifying: $ISO"
++        ./verify-iso.sh "$ISO" | tee verify-report.txt
++
++    - name: Archive build output - Debian 13 XFCE Toolbox amd64
++      uses: actions/upload-artifact@v4
++      with:
++        name: minios-trixie-xfce-toolbox-amd64
++        path: minios-live/build/output/trixie-xfce-toolbox-amd64
++
++  release:
++    needs: build
++    runs-on: ubuntu-latest
++    # 只有真正的 release tag (v*) 才发布 GitHub Release；
++    # CI 验证用的 tag（如 ci-*）只跑 build + verify，不产生 release。
++    if: startsWith(github.event.inputs.tag, 'v')
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          ref: ${{ github.event.inputs.tag }}
++          persist-credentials: false
++
++      - uses: actions/download-artifact@v4
++        with:
++          path: ./artifacts
++
++      - name: Upload Release Assets
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        # 超 2 GiB 的 ISO 拆成 <file>.part.NN 再上传，附 <file>.reassembly.txt
++        run: bash .github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts
+\ No newline at end of file
+diff --git a/.github/workflows/trixie-xfce-ultra-amd64.yml b/.github/workflows/trixie-xfce-ultra-amd64.yml
+index a4102170..7c591f45 100644
+--- a/.github/workflows/trixie-xfce-ultra-amd64.yml
++++ b/.github/workflows/trixie-xfce-ultra-amd64.yml
+@@ -4,17 +4,71 @@ on:
+   workflow_dispatch:
+     inputs:
+       tag:
+-        description: Release tag
++        description: 'Release tag'
+         required: true
+-        type: string
+ 
+ jobs:
+   build:
+-    permissions:
+-      contents: write
+-    uses: ./.github/workflows/build-trixie-iso.yml
+-    with:
+-      tag: ${{ inputs.tag }}
+-      desktop: xfce
+-      variant: ultra
+-      arch: amd64
++    runs-on: ubuntu-latest
++    steps:
++    - name: Clone minios-live Repository
++      run: |
++        git clone --depth 1 --branch ${{ github.event.inputs.tag }} ${{ github.server_url }}/${{ github.repository }}.git
++        cd minios-live
++
++    - name: Enable MiniOS repository (host build tools)
++      run: |
++        # build.conf 預設 DECOMPOSE_DPKG_STATUS=true，構建前 require_host_dpkg_state
++        # 需要本機 minios-dpkg-state；上游 build-trixie-iso.yml 同樣假設此 repo 可用
++        sudo install -d -m 0755 /etc/apt/keyrings
++        sudo curl -fsSL -o /etc/apt/keyrings/minios-linux.asc http://deb.minios.dev/minios-linux.asc
++        echo "deb [signed-by=/etc/apt/keyrings/minios-linux.asc] http://deb.minios.dev/debian/ generic main contrib non-free" | sudo tee /etc/apt/sources.list.d/minios.list >/dev/null
++
++    - name: Install dependencies
++      run: |
++        sudo apt-get update
++        sudo apt-get install -y \
++          sudo binutils debootstrap squashfs-tools xz-utils lz4 zstd \
++          xorriso mtools rsync grub-common gettext \
++          dosfstools curl \
++          jq file python3 xmlstarlet minios-dpkg-state
++
++    - name: Run build - Debian 13 XFCE Ultra amd64
++      run: |
++        cd minios-live
++        echo "Starting build for Debian 13 XFCE Ultra amd64..."
++        # Extract version from tag (remove 'v' prefix if present)
++        RELEASE_VERSION="${{ github.event.inputs.tag }}"
++        RELEASE_VERSION="${RELEASE_VERSION#v}"
++        export RELEASE_VERSION
++        echo "Building with RELEASE_VERSION: $RELEASE_VERSION"
++        sudo -E ./minios-cmd -d trixie -a amd64 -de xfce -pv ultra -dkms -kl -ib dracut
++        sudo mkdir -p build/output/trixie-xfce-ultra-amd64
++        sudo mv build/iso/*.iso build/output/trixie-xfce-ultra-amd64/
++        sudo mv build/iso/*.sha256 build/output/trixie-xfce-ultra-amd64/ || true
++        echo "Build completed for Debian 13 XFCE Ultra amd64."
++
++    - name: Archive build output - Debian 13 XFCE Ultra amd64
++      uses: actions/upload-artifact@v4
++      with:
++        name: minios-trixie-xfce-ultra-amd64
++        path: minios-live/build/output/trixie-xfce-ultra-amd64
++
++  release:
++    needs: build
++    runs-on: ubuntu-latest
++    if: startsWith(github.event.inputs.tag, 'v')
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          ref: ${{ github.event.inputs.tag }}
++          persist-credentials: false
++
++      - uses: actions/download-artifact@v4
++        with:
++          path: ./artifacts
++
++      - name: Upload Release Assets
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: bash .github/scripts/upload-release-assets.sh "${{ github.event.inputs.tag }}" "${{ github.repository }}" ./artifacts

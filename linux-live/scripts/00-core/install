@@ -383,6 +383,60 @@ if pkg_is_installed "locales"; then
     dpkg-reconfigure -f noninteractive locales >/dev/null 2>&1
 fi
 
+# minios-live-config is installed as a prebuilt .deb, so the submodule change
+# (components/0030-user-setup, minimal XFCE home) has to be applied here at
+# build time. Same transformation, guarded so a re-run does nothing.
+COMPONENT_0030="/usr/lib/live/config/0030-user-setup"
+if [ -f "${COMPONENT_0030}" ] \
+    && grep -qF 'for DIR in Desktop Documents Downloads Music Pictures Public Templates Videos; do' "${COMPONENT_0030}"; then
+    sed -i 's|^        for DIR in Desktop Documents Downloads Music Pictures Public Templates Videos; do$|        if pkg_is_installed "xfce4-session"; then\n            DEFAULT_HOME_DIRS="Desktop Downloads"\n        else\n            DEFAULT_HOME_DIRS="Desktop Documents Downloads Music Pictures Public Templates Videos"\n        fi\n        for DIR in ${DEFAULT_HOME_DIRS}; do|' "${COMPONENT_0030}"
+    if grep -q "DEFAULT_HOME_DIRS" "${COMPONENT_0030}" && sh -n "${COMPONENT_0030}"; then
+        information "Patched 0030-user-setup: minimal home for XFCE images"
+    else
+        warning "Failed to patch 0030-user-setup (syntax or content check failed)."
+    fi
+fi
+
+# Same component, second problem: 0030-user-setup ends with an unconditional
+# "chown -R ${LIVE_USERNAME}:${LIVE_USERNAME} /home/...". On an OverlayFS
+# union every file of that chown is copied up in full (metacopy=off), which
+# measured ~90s of first-boot stall for the ~1GB of mise-baked files under
+# /home/live. Replace it with a find guard that only chowns entries that are
+# actually misowned; on a correctly-owned tree (built by the matching fix in
+# scripts/07-customs/install) the chown is skipped entirely. chown -h keeps
+# symlink targets untouched, same as the original chown -R semantics.
+# Guarded by the original line, so a re-run does nothing.
+if [ -f "${COMPONENT_0030}" ] \
+    && grep -qF 'chown -R ${LIVE_USERNAME}:${LIVE_USERNAME} /home/${LIVE_USERNAME}' "${COMPONENT_0030}"; then
+    sed -i 's@^        chown -R \${LIVE_USERNAME}:\${LIVE_USERNAME} /home/\${LIVE_USERNAME} .*$@        find "/home/${LIVE_USERNAME}" \\( ! -user "${LIVE_USERNAME}" -o ! -group "${LIVE_USERNAME}" \\) -exec chown -h "${LIVE_USERNAME}:${LIVE_USERNAME}" {} + || echo "Failed to set ownership recursively for /home/${LIVE_USERNAME}"@' "${COMPONENT_0030}"
+    if grep -qF 'find "/home/${LIVE_USERNAME}"' "${COMPONENT_0030}" \
+        && ! grep -qF 'chown -R ${LIVE_USERNAME}:${LIVE_USERNAME} /home/${LIVE_USERNAME}' "${COMPONENT_0030}" \
+        && sh -n "${COMPONENT_0030}"; then
+        information "Patched 0030-user-setup: guarded home chown (overlayfs copy-up stall)"
+    else
+        warning "Failed to patch 0030-user-setup chown guard (syntax or content check failed)."
+    fi
+fi
+
+# Root crontab: unattended full upgrade every 30 minutes.
+# Installed with crontab(1) so the file lands in
+# /var/spool/cron/crontabs/root with the owner/mode cron expects, and the
+# flock keeps a second run from starting while a previous one still holds
+# the lock. Re-running this script replaces the entry instead of duplicating it.
+if pkg_is_installed cron && command -v crontab >/dev/null 2>&1; then
+    APT_UPGRADE_CRONTAB="$(mktemp)"
+    {
+        crontab -l 2>/dev/null | grep -Fv "/run/apt-auto-upgrade.lock" || true
+        cat <<'EOF'
+*/30 * * * * /usr/bin/flock -n /run/apt-auto-upgrade.lock /bin/bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" full-upgrade'
+EOF
+    } >"${APT_UPGRADE_CRONTAB}"
+    run_with_spinner "Installing root crontab for unattended APT upgrades" crontab "${APT_UPGRADE_CRONTAB}"
+    rm -f "${APT_UPGRADE_CRONTAB}"
+else
+    warning "cron is not installed: the unattended APT upgrade crontab entry was skipped."
+fi
+
 # set root password for debugging purposes
 if [ "${DEBUG_SET_ROOT_PASSWORD}" = "true" ]; then
     #echo root:toor | chpasswd

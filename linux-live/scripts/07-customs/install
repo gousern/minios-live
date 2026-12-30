@@ -1,0 +1,253 @@
+#!/bin/bash
+
+# ========================================
+# == Custom Packages Module             ==
+# ========================================
+# This module installs packages from your dotfiles/system-provision.sh
+# Edit packages.list to add/remove packages.
+
+set -e          # exit on error
+set -o pipefail # exit on pipeline error
+set -u          # treat unset variable as error
+
+. /minioslib
+. /minios_build.conf
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+
+console_colors
+
+# ============================================
+# Add Cloudflare WARP repository
+# ============================================
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Setting up Cloudflare WARP repository..."
+fi
+
+install -m 0755 -d /usr/share/keyrings /etc/apt/sources.list.d
+
+curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+    | gpg --yes --dearmor \
+    --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg 2>/dev/null || true
+
+chmod 0644 /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg 2>/dev/null || true
+
+cat >/etc/apt/sources.list.d/cloudflare-client.list <<EOF
+deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${DISTRIBUTION} main
+EOF
+
+apt-get update --allow-releaseinfo-change 2>/dev/null || true
+
+# ============================================
+# Install packages from list
+# ============================================
+/condinapt -l "${SCRIPT_DIR}/packages.list" -c "${SCRIPT_DIR}/minios_build.conf" -m "${SCRIPT_DIR}/condinapt.map"
+if [ $? -ne 0 ]; then
+    echo "Failed to install packages."
+    exit 1
+fi
+
+# ============================================
+# Install mise via curl (not apt)
+# ============================================
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Installing mise..."
+fi
+
+# System-wide install: the plain installer would land in /root/.local/bin
+# (invisible to the live user), so pin the path to /usr/local/bin.
+curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+    || echo "WARNING: mise install failed"
+
+# Bake the mise toolchain declared in /home/live/.mise.toml (this module's
+# rootcopy-install, copied into the chroot before this hook runs) into the
+# image, so the live user gets the default tools offline on first boot.
+# Files land root-owned in /home/live, the same pattern the fonts bake
+# relies on; live-config chowns the home at first boot.
+if [ -f /home/live/.mise.toml ]; then
+    if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+        echo "Baking mise tools from /home/live/.mise.toml ..."
+    fi
+    (cd /home/live && HOME=/home/live /usr/local/bin/mise install) \
+        || echo "WARNING: mise tool bake failed"
+
+    # Drop the download/build caches that mise, npm and pip leave behind:
+    # they are pure bloat inside the image and are rebuilt on demand.
+    # mise prune keeps only the versions the project actually uses.
+    (cd /home/live && HOME=/home/live /usr/local/bin/mise prune) \
+        || echo "WARNING: mise prune failed"
+    (cd /home/live && HOME=/home/live /usr/local/bin/mise cache clean) \
+        || echo "WARNING: mise cache clean failed"
+    rm -rf /home/live/.cache/pip /home/live/.cache/uv /home/live/.npm \
+        /home/live/.cache/mise \
+        /home/live/.local/share/mise/.cache \
+        /home/live/.local/share/mise/installs/*/lib/node_modules/npm/cache \
+        /home/live/.local/share/mise/installs/*/.npm \
+        /home/live/.local/share/mise/installs/*/.cache \
+        2>/dev/null || true
+    find /home/live/.local/share/mise/installs -name '__pycache__' -type d \
+        -prune -exec rm -rf {} + 2>/dev/null || true
+else
+    echo "WARNING: /home/live/.mise.toml not found; skipping mise tool bake"
+fi
+
+# Activate mise for interactive shells seeded from skel (guarded re-run).
+if [ -f /etc/skel/.bashrc ] && ! grep -q 'mise activate bash' /etc/skel/.bashrc; then
+    cat >>/etc/skel/.bashrc << 'MISE_EOF'
+
+# mise toolchain activation (https://mise.jdx.dev)
+if command -v mise >/dev/null 2>&1; then
+    eval "$(mise activate bash)"
+fi
+MISE_EOF
+fi
+
+# ============================================
+# Apply macOS-style keyboard shortcuts
+# ============================================
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Applying macOS-style keyboard shortcuts..."
+fi
+
+# Set keyboard layout to US Apple model with Ctrl/Win swap
+setxkbmap -layout us -model apple 2>/dev/null || true
+setxkbmap -option ctrl:swap_lwin_lctl 2>/dev/null || true
+
+# Copy keyboard shortcuts to skel (for new users)
+mkdir -p /etc/skel/.config/xfce4/terminal
+mkdir -p /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml
+
+if [ -f "${SCRIPT_DIR}/rootcopy-install/etc/skel/.config/xfce4/terminal/accels.scm" ]; then
+    cp "${SCRIPT_DIR}/rootcopy-install/etc/skel/.config/xfce4/terminal/accels.scm" \
+       /etc/skel/.config/xfce4/terminal/accels.scm
+fi
+
+if [ -f "${SCRIPT_DIR}/rootcopy-install/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml" ]; then
+    cp "${SCRIPT_DIR}/rootcopy-install/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml" \
+       /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml
+fi
+
+# ============================================
+# Setup Fcitx5 input method
+# ============================================
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Setting up Fcitx5 input method..."
+fi
+
+# Write fcitx5 profile for new users
+mkdir -p /etc/skel/.config/fcitx5
+cat > /etc/skel/.config/fcitx5/profile << 'PROFILE_EOF'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=chewing
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=chewing
+Layout=
+
+[GroupOrder]
+0=Default
+PROFILE_EOF
+
+# Set environment variables for input method
+mkdir -p /etc/skel
+cat >> /etc/skel/.xprofile << 'XPROFILE_EOF'
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export XMODIFIERS="@im=fcitx"
+XPROFILE_EOF
+
+# ============================================
+# Boot-time timezone + NTP sync (root crontab @reboot)
+# ============================================
+# tz.sh is idempotent: the LIVE_TIMEZONE bake already matches Asia/Taipei,
+# so the boot run mainly enables NTP sync. Offline boots fall back to
+# timedatectl inside tz.sh and the cron entry records a failure for that
+# boot only. Same install pattern as 00-core's apt-upgrade crontab.
+if command -v crontab >/dev/null 2>&1 && [ -f /usr/local/bin/tz.sh ]; then
+    if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+        echo "Installing root crontab entry for tz.sh (@reboot)..."
+    fi
+    TZ_CRONTAB="$(mktemp)"
+    {
+        crontab -l 2>/dev/null | grep -Fv '/usr/local/bin/tz.sh' || true
+        echo "@reboot /usr/local/bin/tz.sh"
+    } >"${TZ_CRONTAB}"
+    if crontab "${TZ_CRONTAB}"; then
+        echo "root crontab: @reboot /usr/local/bin/tz.sh"
+    else
+        echo "WARNING: failed to install tz.sh crontab entry"
+    fi
+    rm -f "${TZ_CRONTAB}"
+else
+    echo "WARNING: crontab or /usr/local/bin/tz.sh missing; boot-time tz sync skipped"
+fi
+
+# ============================================
+# Refresh font cache
+# ============================================
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Refreshing font cache..."
+fi
+
+fc-cache -fv >/dev/null 2>&1 || true
+
+# ============================================
+# Bake PingFang fonts into the live home (works offline on first boot)
+# ============================================
+# macos_style_firefox_fonts.sh otherwise downloads the fonts at login, but the
+# first boot usually has no network yet, so /home/live/.local/share/fonts is
+# left empty. Run it here with HOME=/home/live so the .otf files and the
+# fontconfig rule are baked into the image. The Firefox step always fails at
+# build time (no profile exists until Firefox has run once) - that is expected,
+# so ignore the exit code; the login autostart finishes the Firefox part later.
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Baking PingFang fonts into /home/live/.local/share/fonts..."
+fi
+
+if [ -f /home/live/bin/macos_style_firefox_fonts.sh ]; then
+    HOME=/home/live bash /home/live/bin/macos_style_firefox_fonts.sh \
+        || echo "NOTE: PingFang bake returned non-zero (no Firefox profile at build is expected); see STEP 2 above for font clone status"
+else
+    echo "WARNING: /home/live/bin/macos_style_firefox_fonts.sh not found; PingFang fonts not baked"
+fi
+
+# ============================================
+# Seed the baked live user home with skel configs
+# ============================================
+# /home/live is baked into the image by this module's rootcopy, and Debian's
+# adduser skips the /etc/skel copy when the home dir already exists
+# ("home directory already exists. Not touching this directory").
+# Without this copy the live session gets no xfce4 theme/wallpaper,
+# no panel config and no autostart entries. Must run LAST so all skel
+# edits from earlier modules (04/05/07) are included.
+if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
+    echo "Seeding /home/live from /etc/skel..."
+fi
+
+if [ -d /home/live ]; then
+    cp -a /etc/skel/. /home/live/
+fi
+
+# ============================================
+# Bake correct ownership into /home/live
+# ============================================
+# Everything above (mise installs, skel seed, font bake) lands in
+# /home/live root-owned. At first boot live-config runs chown -R on this
+# tree; on an OverlayFS union every entry of that chown is copied up in
+# full, which measured ~90s of boot stall for the ~1GB of baked files.
+# The live account does not exist in this chroot (user-setup creates it
+# at first boot with the uid/gid hardcoded as 1000 in
+# components/0030-user-setup), so chown numerically. -h keeps symlink
+# ownership on the link itself, never on its target.
+if [ -d /home/live ]; then
+    echo "Baking ownership of /home/live to 1000:1000..."
+    find /home/live \( ! -uid 1000 -o ! -gid 1000 \) -exec chown -h 1000:1000 {} +
+fi
+
+echo "Custom packages installed successfully."

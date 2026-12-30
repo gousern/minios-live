@@ -1,4 +1,4 @@
-name: Create Release and Build ISOs
+name: Create Release and Trigger Workflows
 
 on:
   push:
@@ -7,44 +7,73 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.set_tag.outputs.tag_name }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set Release Tag Name
+        id: set_tag
+        run: echo "tag_name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Read Release Notes
+        id: release_notes
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          NOTES_FILE="release-notes/RELEASE_NOTES_${TAG_NAME}.md"
+
+          if [ -f "$NOTES_FILE" ]; then
+            echo "notes_file=$NOTES_FILE" >> $GITHUB_OUTPUT
+            echo "found=true" >> $GITHUB_OUTPUT
+          else
+            echo "found=false" >> $GITHUB_OUTPUT
+            echo "Release notes file not found: $NOTES_FILE"
+          fi
+
       - name: Create Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists."
-            exit 0
-          fi
-          notes="release-notes/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
-          if [[ -f "$notes" ]]; then
-            args=(--notes-file "$notes")
-          else
-            args=(--notes "Release for $GITHUB_REF_NAME")
-          fi
-          gh release create "$GITHUB_REF_NAME" --title "Release $GITHUB_REF_NAME" "${args[@]}" --repo "$GITHUB_REPOSITORY"
+          repo=${{ github.repository }}
+          tag_name=${{ steps.set_tag.outputs.tag_name }}
 
-  build:
+          if gh release view "$tag_name" --repo "$repo" >/dev/null 2>&1; then
+            echo "Release $tag_name already exists, skipping creation."
+          elif [ "${{ steps.release_notes.outputs.found }}" = "true" ]; then
+            gh release create "$tag_name" \
+              --title "Release $tag_name" \
+              --notes-file "${{ steps.release_notes.outputs.notes_file }}" \
+              --repo "$repo"
+          else
+            gh release create "$tag_name" \
+              --title "Release $tag_name" \
+              --notes "Release notes for $tag_name" \
+              --repo "$repo"
+          fi
+
+  trigger_workflows:
     needs: release
-    name: trixie-${{ matrix.desktop }}-${{ matrix.variant }}-${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { desktop: flux, variant: minimum, arch: amd64 }
-          - { desktop: flux, variant: minimum, arch: i386 }
-          - { desktop: xfce, variant: standard, arch: amd64 }
-          - { desktop: xfce, variant: standard, arch: i386 }
-          - { desktop: xfce, variant: toolbox, arch: amd64 }
-          - { desktop: xfce, variant: ultra, arch: amd64 }
-    uses: ./.github/workflows/build-trixie-iso.yml
-    with:
-      tag: ${{ github.ref_name }}
-      desktop: ${{ matrix.desktop }}
-      variant: ${{ matrix.variant }}
-      arch: ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger trixie-xfce-toolbox-amd64
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'trixie-xfce-toolbox-amd64.yml',
+              // 用触发本 workflow 的 ref（release tag），而不是写死的 master：
+              // 合并后的 workflow/上传脚本必须来自发布所用的那个 ref。
+              ref: '${{ github.ref }}',
+              inputs: {
+                tag: '${{ needs.release.outputs.tag_name }}'
+              }
+            })

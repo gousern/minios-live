@@ -65,6 +65,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: minios-trixie-${{ inputs.desktop }}-${{ inputs.variant }}-${{ inputs.arch }}
@@ -73,4 +78,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+        run: bash .github/scripts/upload-release-assets.sh "$TAG" "$GITHUB_REPOSITORY" artifacts

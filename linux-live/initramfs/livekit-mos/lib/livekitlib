@@ -465,6 +465,34 @@ aufs_is_supported() {
    cat /proc/filesystems | grep aufs >/dev/null 2>&1
 }
 
+overlay_is_supported() {
+   cat /proc/filesystems | grep -w overlay >/dev/null 2>&1
+}
+
+# OverlayFS mount options for the union.
+# $1 = changes directory that becomes the upper layer
+# $2 = colon separated lower dirs
+#
+# SquashFS lower layers are immutable and the union is rebuilt from scratch on
+# every boot, so an index would only buy a full extra pass over every layer at
+# mount time, on media where reading is the scarce resource. metacopy would
+# copy lower metadata into the upper layer, which costs a write per lower file.
+# redirect_dir keeps directory renames O(1) instead of copying the whole tree
+# up, which is what dpkg and apt do constantly.
+overlay_mount_options() {
+   local CHANGES="$1"
+   local LOWERDIR="$2"
+   local FSTYPE
+
+   FSTYPE=$(stat -f -c %T "$CHANGES" 2>/dev/null)
+   printf '%s' "lowerdir=$LOWERDIR,upperdir=$CHANGES/changes,workdir=$CHANGES/workdir,index=off,metacopy=off,redirect_dir=on"
+   # A memory backed upper layer has nothing durable to flush, so let overlay
+   # skip the work directory entirely.
+   case "$FSTYPE" in
+   tmpfs | ramfs) printf '%s' ",volatile" ;;
+   esac
+}
+
 aufs_ng_is_loaded() {
    [ -d "${MINIOS_SYS_MODULE:-/sys/module}/aufs_ng" ]
 }
@@ -587,7 +615,17 @@ get_union_fs() {
          fi
          ;;
       overlayfs)
-         echo "overlayfs"
+         # An explicit request must not hard fail the boot when the module is
+         # missing: fall back to AUFS when it can carry the union, and warn.
+         if overlay_is_supported >/dev/null; then
+            echo "overlayfs"
+         elif aufs_is_supported >/dev/null; then
+            echo "Warning: overlayfs requested but unavailable; using aufs instead" >&2
+            echo "aufs"
+         else
+            echo "Warning: overlayfs requested but unavailable and aufs is missing too" >&2
+            echo "overlayfs"
+         fi
          return
          ;;
       *)
@@ -670,7 +708,18 @@ init_union() {
       [ -n "$UNION_PARAM" ] && [ "$UNION_PARAM" = "overlayfs" ] && echo "(forced by union=$UNION_PARAM parameter)"
       mkdir -p "$1/changes"
        mkdir -p "$1/workdir"
-       mount -t overlay overlay -o lowerdir=$(find "$3" -mindepth 1 -maxdepth 1 | sortmod | tac | tr '\n' ':' | sed -r 's/:$//'),upperdir=$1/changes,workdir=$1/workdir $2 || RESULT=$?
+       local LOWERDIR OPTIONS
+       LOWERDIR=$(find "$3" -mindepth 1 -maxdepth 1 | sortmod | tac | tr '\n' ':' | sed -r 's/:$//')
+       # An overlay union with no lower layers is not a union, it is a bare
+       # tmpfs root: refuse it here rather than boot a hollow system.
+       if [ -z "$LOWERDIR" ]; then
+          echo "No squashfs bundles found in $3; cannot build the overlay union"
+          RESULT=1
+       else
+          echo "* union layers: $(printf '%s' "$LOWERDIR" | awk -F: '{print NF}')"
+          OPTIONS=$(overlay_mount_options "$1" "$LOWERDIR") || RESULT=$?
+          [ "$RESULT" -eq 0 ] && mount -t overlay overlay -o "$OPTIONS" "$2" || RESULT=$?
+       fi
    fi
    [ "$RESULT" = 0 ] && return 0
    [ "${MINIOS_VENTOY_PERSISTENCE:-}" = true ] || return "$RESULT"
@@ -3497,6 +3546,44 @@ squashfs_generation_restore() {
    SQUASHFS_ACTIVE_GENERATION="current"
 }
 
+# A pre-created ext4 image file is the simplest persistence to set up: it
+# survives a USB stick being wiped of partitions. Adopt one before any session
+# logic so a hand-made image always wins.
+# $1 = changes directory
+# $2.. = candidate image files, tried in order
+user_image_changes() {
+   local CHANGES="$1"
+   shift
+   local CANDIDATE TYPE LABEL
+
+   for CANDIDATE in "$@"; do
+      [ -f "$CANDIDATE" ] || continue
+      TYPE=$(device_tag "$CANDIDATE" TYPE)
+      case "$TYPE" in
+      ext2 | ext3 | ext4) ;;
+      *)
+         echo "Ignoring changes image $(basename "$CANDIDATE") (filesystem '$TYPE')"
+         continue
+         ;;
+      esac
+
+      LABEL=$(device_tag "$CANDIDATE" LABEL)
+      echo_white_star
+      if [ "$LABEL" = "persistent" ]; then
+         echo "Mounting persistent changes from $(basename "$CANDIDATE")"
+      else
+         echo "Mounting changes from $(basename "$CANDIDATE") (label '$LABEL')"
+      fi
+      if mount -o loop,errors=remount-ro "$CANDIDATE" "$CHANGES"; then
+         return 0
+      fi
+      boot_warning_notify error persistence "Changes image $(basename "$CANDIDATE") could not be mounted."
+      return 1
+   done
+
+   return 1
+}
+
 # Activate persistent changes
 # $1 = data directory
 # $2 = target changes directory
@@ -4569,6 +4656,14 @@ persistent_changes() {
 
    # Setup the directory anyway, it will be used in all cases
    mkdir -p "$CHANGES"
+
+   if user_image_changes "$CHANGES" \
+      "$DATA/minios.dat" \
+      "$DATAMNT/minios.dat" \
+      "$DATAMNT/storage/minios.dat" \
+      "$DATAMNT/persistent/minios.dat"; then
+      return
+   fi
 
    # If persistent changes are not requested, end here,
    # so memory will be used to save changes temporarily

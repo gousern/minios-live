@@ -74,7 +74,7 @@ bind_perch_bundles "$DATA" || fatal "Cannot prepare external bundles"
 mount_bundles "$DATA" "$BUNDLES" || fatal "Cannot mount system bundles"
 debug_shell
 
-# init aufs union, or setup overlayfs union
+# init overlayfs union, or setup aufs union
 init_union "$CHANGES" "$UNION" "$BUNDLES" ||
     fatal "Cannot construct the root union"
 

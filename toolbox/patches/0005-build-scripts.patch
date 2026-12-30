@@ -1,0 +1,362 @@
+diff --git a/linux-live/scripts/00-core/install b/linux-live/scripts/00-core/install
+index 8c2aaeba..564e8a03 100644
+--- a/linux-live/scripts/00-core/install
++++ b/linux-live/scripts/00-core/install
+@@ -383,6 +383,60 @@ if pkg_is_installed "locales"; then
+     dpkg-reconfigure -f noninteractive locales >/dev/null 2>&1
+ fi
+ 
++# minios-live-config is installed as a prebuilt .deb, so the submodule change
++# (components/0030-user-setup, minimal XFCE home) has to be applied here at
++# build time. Same transformation, guarded so a re-run does nothing.
++COMPONENT_0030="/usr/lib/live/config/0030-user-setup"
++if [ -f "${COMPONENT_0030}" ] \
++    && grep -qF 'for DIR in Desktop Documents Downloads Music Pictures Public Templates Videos; do' "${COMPONENT_0030}"; then
++    sed -i 's|^        for DIR in Desktop Documents Downloads Music Pictures Public Templates Videos; do$|        if pkg_is_installed "xfce4-session"; then\n            DEFAULT_HOME_DIRS="Desktop Downloads"\n        else\n            DEFAULT_HOME_DIRS="Desktop Documents Downloads Music Pictures Public Templates Videos"\n        fi\n        for DIR in ${DEFAULT_HOME_DIRS}; do|' "${COMPONENT_0030}"
++    if grep -q "DEFAULT_HOME_DIRS" "${COMPONENT_0030}" && sh -n "${COMPONENT_0030}"; then
++        information "Patched 0030-user-setup: minimal home for XFCE images"
++    else
++        warning "Failed to patch 0030-user-setup (syntax or content check failed)."
++    fi
++fi
++
++# Same component, second problem: 0030-user-setup ends with an unconditional
++# "chown -R ${LIVE_USERNAME}:${LIVE_USERNAME} /home/...". On an OverlayFS
++# union every file of that chown is copied up in full (metacopy=off), which
++# measured ~90s of first-boot stall for the ~1GB of mise-baked files under
++# /home/live. Replace it with a find guard that only chowns entries that are
++# actually misowned; on a correctly-owned tree (built by the matching fix in
++# scripts/07-customs/install) the chown is skipped entirely. chown -h keeps
++# symlink targets untouched, same as the original chown -R semantics.
++# Guarded by the original line, so a re-run does nothing.
++if [ -f "${COMPONENT_0030}" ] \
++    && grep -qF 'chown -R ${LIVE_USERNAME}:${LIVE_USERNAME} /home/${LIVE_USERNAME}' "${COMPONENT_0030}"; then
++    sed -i 's@^        chown -R \${LIVE_USERNAME}:\${LIVE_USERNAME} /home/\${LIVE_USERNAME} .*$@        find "/home/${LIVE_USERNAME}" \\( ! -user "${LIVE_USERNAME}" -o ! -group "${LIVE_USERNAME}" \\) -exec chown -h "${LIVE_USERNAME}:${LIVE_USERNAME}" {} + || echo "Failed to set ownership recursively for /home/${LIVE_USERNAME}"@' "${COMPONENT_0030}"
++    if grep -qF 'find "/home/${LIVE_USERNAME}"' "${COMPONENT_0030}" \
++        && ! grep -qF 'chown -R ${LIVE_USERNAME}:${LIVE_USERNAME} /home/${LIVE_USERNAME}' "${COMPONENT_0030}" \
++        && sh -n "${COMPONENT_0030}"; then
++        information "Patched 0030-user-setup: guarded home chown (overlayfs copy-up stall)"
++    else
++        warning "Failed to patch 0030-user-setup chown guard (syntax or content check failed)."
++    fi
++fi
++
++# Root crontab: unattended full upgrade every 30 minutes.
++# Installed with crontab(1) so the file lands in
++# /var/spool/cron/crontabs/root with the owner/mode cron expects, and the
++# flock keeps a second run from starting while a previous one still holds
++# the lock. Re-running this script replaces the entry instead of duplicating it.
++if pkg_is_installed cron && command -v crontab >/dev/null 2>&1; then
++    APT_UPGRADE_CRONTAB="$(mktemp)"
++    {
++        crontab -l 2>/dev/null | grep -Fv "/run/apt-auto-upgrade.lock" || true
++        cat <<'EOF'
++*/30 * * * * /usr/bin/flock -n /run/apt-auto-upgrade.lock /bin/bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" full-upgrade'
++EOF
++    } >"${APT_UPGRADE_CRONTAB}"
++    run_with_spinner "Installing root crontab for unattended APT upgrades" crontab "${APT_UPGRADE_CRONTAB}"
++    rm -f "${APT_UPGRADE_CRONTAB}"
++else
++    warning "cron is not installed: the unattended APT upgrade crontab entry was skipped."
++fi
++
+ # set root password for debugging purposes
+ if [ "${DEBUG_SET_ROOT_PASSWORD}" = "true" ]; then
+     #echo root:toor | chpasswd
+diff --git a/linux-live/scripts/04-xfce-desktop/install b/linux-live/scripts/04-xfce-desktop/install
+index 993c9340..aa069bb5 100644
+--- a/linux-live/scripts/04-xfce-desktop/install
++++ b/linux-live/scripts/04-xfce-desktop/install
+@@ -10,8 +10,6 @@ console_colors
+ 
+ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+ 
+-rm -rf /usr/share/backgrounds
+-
+ if ! /condinapt -l "${SCRIPT_DIR}/packages.list" -c "${SCRIPT_DIR}/minios_build.conf" -m "${SCRIPT_DIR}/condinapt.map"; then
+     echo "Failed to install packages."
+     exit 1
+@@ -848,3 +846,48 @@ fi
+ if [ "$PACKAGE_VARIANT" != "minimum" ]; then
+     rm -f /usr/share/applications/taskmanager.desktop
+ fi
++
++# New user homes default to Desktop, Downloads and bin only.
++# Trim the XDG dir set that user-setup seeds from /etc/skel ...
++install -d /etc/skel/.config
++cat >/etc/skel/.config/user-dirs.dirs <<'EOF'
++XDG_DESKTOP_DIR="$HOME/Desktop"
++XDG_DOWNLOAD_DIR="$HOME/Downloads"
++EOF
++
++# ... and stop xdg-user-dirs-update from re-adding the other directories
++# on the first login of a new user.
++cat >/etc/skel/.config/user-dirs.conf <<'EOF'
++enabled=False
++EOF
++
++mkdir -p /etc/skel/bin
++
++# The live user's first-boot directory list comes from the packaged
++# minios-live-config (0030-user-setup), which seeds the full XDG set. The
++# xfce-minimal-home fix lives in our submodule, but the image installs that
++# package from apt, so apply the identical change here: on XFCE the live user
++# gets only Desktop and Downloads.
++LIVE_CONFIG_0030="/usr/lib/live/config/0030-user-setup"
++if [ -f "${LIVE_CONFIG_0030}" ] && ! grep -q "DEFAULT_HOME_DIRS" "${LIVE_CONFIG_0030}"; then
++    if ! grep -qF "for DIR in Desktop Documents Downloads Music Pictures Public Templates Videos; do" "${LIVE_CONFIG_0030}"; then
++        echo "ERROR: ${LIVE_CONFIG_0030} no longer seeds the expected directory list; update this patch." >&2
++        exit 1
++    fi
++    awk '
++        !patched && /for DIR in Desktop Documents Downloads Music Pictures Public Templates Videos; do/ {
++            print "        # MiniOS: on XFCE the live home keeps only Desktop and Downloads."
++            print "        DEFAULT_HOME_DIRS=\"Desktop Documents Downloads Music Pictures Public Templates Videos\""
++            print "        if pkg_is_installed \"xfce4-session\"; then"
++            print "            DEFAULT_HOME_DIRS=\"Desktop Downloads\""
++            print "        fi"
++            print "        for DIR in ${DEFAULT_HOME_DIRS}; do"
++            patched = 1
++            next
++        }
++        { print }
++    ' "${LIVE_CONFIG_0030}" >"${LIVE_CONFIG_0030}.new"
++    cat "${LIVE_CONFIG_0030}.new" >"${LIVE_CONFIG_0030}"
++    rm -f "${LIVE_CONFIG_0030}.new"
++    sh -n "${LIVE_CONFIG_0030}"
++fi
+diff --git a/linux-live/scripts/04-xfce-desktop/rootcopy-install/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml b/linux-live/scripts/04-xfce-desktop/rootcopy-install/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml
+index 34e31fdf..4dc6af88 100644
+--- a/linux-live/scripts/04-xfce-desktop/rootcopy-install/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml
++++ b/linux-live/scripts/04-xfce-desktop/rootcopy-install/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml
+@@ -14,28 +14,27 @@
+   </property>
+   <property name="backdrop" type="empty">
+     <property name="screen0" type="empty">
+-      <property name="monitor0" type="empty">
+-        <property name="image-path" type="string" value="/usr/share/backgrounds/minios-wallpaper.jpg"/>
+-        <property name="image-style" type="int" value="5"/>
+-        <property name="image-show" type="bool" value="true"/>
+-      </property>
+-      <property name="monitor1" type="empty">
+-        <property name="image-path" type="string" value="/usr/share/backgrounds/minios-wallpaper.jpg"/>
+-        <property name="image-style" type="int" value="5"/>
+-        <property name="image-show" type="bool" value="true"/>
+-      </property>
+-      <property name="monitor2" type="empty">
+-        <property name="image-path" type="string" value="/usr/share/backgrounds/minios-wallpaper.jpg"/>
+-        <property name="image-style" type="int" value="5"/>
+-        <property name="image-show" type="bool" value="true"/>
+-      </property>
+-      <property name="monitor3" type="empty">
+-        <property name="image-path" type="string" value="/usr/share/backgrounds/minios-wallpaper.jpg"/>
+-        <property name="image-style" type="int" value="5"/>
+-        <property name="image-show" type="bool" value="true"/>
++      <property name="monitorVirtual-1" type="empty">
++        <property name="workspace0" type="empty">
++          <property name="last-image" type="string" value="/usr/share/backgrounds/minios6-standard.jpg"/>
++          <property name="image-style" type="int" value="5"/>
++        </property>
++        <property name="workspace1" type="empty">
++          <property name="last-image" type="string" value="/usr/share/backgrounds/minios6-standard.jpg"/>
++          <property name="image-style" type="int" value="5"/>
++        </property>
++        <property name="workspace2" type="empty">
++          <property name="last-image" type="string" value="/usr/share/backgrounds/minios6-standard.jpg"/>
++          <property name="image-style" type="int" value="5"/>
++        </property>
++        <property name="workspace3" type="empty">
++          <property name="last-image" type="string" value="/usr/share/backgrounds/minios6-standard.jpg"/>
++          <property name="image-style" type="int" value="5"/>
++        </property>
+       </property>
+     </property>
+   </property>
++  <property name="last-settings-migration-version" type="uint" value="1"/>
+   <property name="desktop-menu" type="empty">
+     <property name="show" type="bool" value="false"/>
+   </property>
+diff --git a/linux-live/scripts/05-apps/install b/linux-live/scripts/05-apps/install
+index 5f0dd86a..c21706e8 100644
+--- a/linux-live/scripts/05-apps/install
++++ b/linux-live/scripts/05-apps/install
+@@ -49,6 +49,33 @@ EOF
+     fi
+ fi
+ 
++# Add the official Cloudflare WARP repository before CondinAPT resolves the Toolbox package list.
++if ([ "$PACKAGE_VARIANT" = "toolbox" ] || [ "$PACKAGE_VARIANT" = "ultra" ]) && [ "$DISTRIBUTION_ARCH" = "amd64" ]; then
++    install -m 0755 -d /usr/share/keyrings /etc/apt/sources.list.d
++
++    if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
++        curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
++            | gpg --yes --dearmor \
++            --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
++    else
++        run_with_spinner "Downloading Cloudflare WARP GPG key" curl -fsSL \
++            https://pkg.cloudflareclient.com/pubkey.gpg \
++            | gpg --yes --dearmor \
++            --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
++    fi
++    chmod 0644 /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
++
++    cat >/etc/apt/sources.list.d/cloudflare-client.list <<EOF
++deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${DISTRIBUTION} main
++EOF
++
++    if [ "$VERBOSITY_LEVEL" -ge 1 ]; then
++        apt-get update --allow-releaseinfo-change
++    else
++        run_with_spinner "Updating package lists with Cloudflare WARP repository" apt-get update --allow-releaseinfo-change
++    fi
++fi
++
+ /condinapt -l "${SCRIPT_DIR}/packages.list" -c "${SCRIPT_DIR}/minios_build.conf" -m "${SCRIPT_DIR}/condinapt.map"
+ if [ $? -ne 0 ]; then
+     echo "Failed to install packages."
+@@ -113,3 +140,11 @@ fi
+ if pkg_is_installed "gnome-software"; then
+     mkdir -p /var/cache/swcatalog/cache
+ fi
++
++# ============================================
++# Custom setup for Toolbox/Ultra editions
++# ============================================
++if [ -f "${SCRIPT_DIR}/custom-setup.sh" ]; then
++    echo "Running custom-setup.sh..."
++    bash "${SCRIPT_DIR}/custom-setup.sh" || echo "WARNING: custom-setup.sh failed"
++fi
+diff --git a/linux-live/scripts/05-apps/packages.list b/linux-live/scripts/05-apps/packages.list
+index a85c96a2..bb00e71d 100644
+--- a/linux-live/scripts/05-apps/packages.list
++++ b/linux-live/scripts/05-apps/packages.list
+@@ -1,10 +1,33 @@
+ # ========================================
+ # == Toolbox Edition (and above)        ==
+ # ========================================
++
++# ── Keyboard & Display ──────────────────────────────────────
++x11-xserver-utils +pv=toolbox +pv=ultra       # xrandr, setxkbmap
++x11-utils +pv=toolbox +pv=ultra               # xmodmap, xev
++
++# ── DKMS Modules ───────────────────────────────────────────
++dkms +pv=toolbox +pv=ultra
++linux-headers-amd64 +pv=toolbox +pv=ultra
++broadcom-sta-dkms +pv=toolbox +pv=ultra       # Broadcom WiFi
++apfs-dkms +pv=toolbox +pv=ultra               # Apple APFS
++
++# ── Cloudflare WARP ────────────────────────────────────────
++cloudflare-warp +pv=toolbox +pv=ultra
++
++# ── Input Method (Fcitx5 + Chewing) ─────────────────────────
++fcitx5 +pv=toolbox +pv=ultra
++fcitx5-chewing +pv=toolbox +pv=ultra
++fcitx5-config-qt +pv=toolbox +pv=ultra
++fcitx5-frontend-gtk3 +pv=toolbox +pv=ultra
++fcitx5-frontend-qt5 +pv=toolbox +pv=ultra
++
++# ── Dev Tools ──────────────────────────────────────────────
++# mise is installed via curl, not apt
++
+ android-file-transfer +pv=toolbox +pv=ultra
+ baobab +pv=toolbox +pv=ultra
+ bleachbit +pv=toolbox +pv=ultra
+-codium +da=amd64 +pv=toolbox +pv=ultra
+ czkawka +pv=toolbox +pv=ultra || czkawka-gui +pv=toolbox +pv=ultra
+ doublecmd-gtk +pv=toolbox +pv=ultra
+ galculator +pv=toolbox +pv=ultra
+@@ -22,13 +45,8 @@ keepassxc +pv=toolbox +pv=ultra
+ pdfarranger +pv=toolbox +pv=ultra
+ qdiskinfo +pv=toolbox +pv=ultra
+ qphotorec -d=buster -d=beowulf +pv=toolbox +pv=ultra
+-remmina +pv=toolbox +pv=ultra
+-remmina-plugin-rdp +pv=toolbox +pv=ultra
+-remmina-plugin-vnc +pv=toolbox +pv=ultra
+-rescuezilla +pv=toolbox +pv=ultra
+ transume +pv=toolbox +pv=ultra -d=bookworm -d=daedalus
+ uget +pv=toolbox +pv=ultra
+-veracrypt -d=buster -d=beowulf +pv=toolbox +pv=ultra
+ virt-manager +pv=toolbox +pv=ultra
+ vlc +pv=toolbox +pv=ultra
+ vlc-l10n -lo=en_US +pv=toolbox +pv=ultra
+@@ -36,7 +54,6 @@ vlc-l10n +ml=true +pv=toolbox +pv=ultra
+ vlc-l10n +kl=true +pv=toolbox +pv=ultra
+ vlc-plugin-bittorrent +pv=toolbox +pv=ultra
+ vlc-plugin-samba +pv=toolbox +pv=ultra
+-wireshark +pv=toolbox +pv=ultra
+ wxhexeditor +pv=toolbox +pv=ultra
+ x11vnc +pv=toolbox +pv=ultra
+ zenmap +pv=toolbox +pv=ultra
+diff --git a/linux-live/scripts/10-firefox/install b/linux-live/scripts/10-firefox/install
+index f05c0c50..f20256e0 100644
+--- a/linux-live/scripts/10-firefox/install
++++ b/linux-live/scripts/10-firefox/install
+@@ -96,5 +96,36 @@ elif [ "${DESKTOP_ENVIRONMENT}" == "flux" ]; then
+     done
+ fi
+ 
++# Default add-ons and theme for new profiles.
++# The signed .xpi files are copied by rootcopy-install before this script runs;
++# their provenance lives in rootcopy-install/.../firefox-extensions/SOURCES.txt.
++EXTENSION_DIR="/usr/share/minios/firefox-extensions"
++FIREFOX_LIB_DIR="$(dirname "$(readlink -f "$(command -v "${PACKAGE}")")")"
++install -d "${FIREFOX_LIB_DIR}/distribution" "${FIREFOX_LIB_DIR}/defaults/pref"
++cat >"${FIREFOX_LIB_DIR}/distribution/policies.json" <<EOF
++{
++  "policies": {
++    "ExtensionSettings": {
++      "sqyt.co@gmail.com": {
++        "installation_mode": "force_installed",
++        "install_url": "file://${EXTENSION_DIR}/shortcuts.xpi"
++      },
++      "foxpilot@balakumar.dev": {
++        "installation_mode": "force_installed",
++        "install_url": "file://${EXTENSION_DIR}/foxpilot.xpi"
++      },
++      "{830f38bd-efc5-45dc-a5a6-064d9a638806}": {
++        "installation_mode": "force_installed",
++        "install_url": "file://${EXTENSION_DIR}/dark-mode.xpi"
++      }
++    }
++  }
++}
++EOF
++cat >"${FIREFOX_LIB_DIR}/defaults/pref/minios.js" <<'EOF'
++// MiniOS: compact dark theme for new profiles.
++pref("extensions.activeThemeID", "firefox-compact-dark@mozilla.org");
++EOF
++
+ echo "PACKAGE=\"${PACKAGE}\"" >/.package
+ echo "VERSION=\"$(dpkg -s "${PACKAGE}" | grep Version | sed 's/Version: //g' | sed 's/:/-/g')\"" >>/.package
+diff --git a/linux-live/scripts/10-firefox/packages.list b/linux-live/scripts/10-firefox/packages.list
+index 3834ccc1..aed0f724 100644
+--- a/linux-live/scripts/10-firefox/packages.list
++++ b/linux-live/scripts/10-firefox/packages.list
+@@ -3,23 +3,8 @@ firefox +d=bionic || firefox-esr +dp=debian || firefox-esr +dp=ubuntu -d=bionic
+ # English
+ firefox-locale-en +{lo=C|lo=en_US|ml=true|kl=true} +d=bionic || firefox-esr-locale-en +{lo=C|lo=en_US|ml=true|kl=true} +dp=ubuntu -d=bionic
+ 
+-# German
+-firefox-locale-de +{lo=de_DE|ml=true|kl=true} +d=bionic || firefox-esr-l10n-de +{lo=de_DE|ml=true|kl=true} +dp=debian || firefox-esr-l10n-de +{lo=de_DE|ml=true|kl=true} +dp=ubuntu -d=bionic
++# Chinese (Traditional)
++firefox-locale-zh-hant +d=bionic || firefox-esr-l10n-zh-tw +dp=debian || firefox-esr-l10n-zh-tw +dp=ubuntu -d=bionic
+ 
+-# Spanish
+-firefox-locale-es +{lo=es_ES|ml=true|kl=true} +d=bionic || firefox-esr-l10n-es-es +{lo=es_ES|ml=true|kl=true} +dp=debian || firefox-esr-locale-es +{lo=es_ES|ml=true|kl=true} +dp=ubuntu -d=bionic
+-
+-# French
+-firefox-locale-fr +{lo=fr_FR|ml=true|kl=true} +d=bionic || firefox-esr-l10n-fr +{lo=fr_FR|ml=true|kl=true} +dp=debian || firefox-esr-l10n-fr +{lo=fr_FR|ml=true|kl=true} +dp=ubuntu -d=bionic
+-
+-# Italian
+-firefox-locale-it +{lo=it_IT|ml=true|kl=true} +d=bionic || firefox-esr-l10n-it +{lo=it_IT|ml=true|kl=true} +dp=debian || firefox-esr-l10n-it +{lo=it_IT|ml=true|kl=true} +dp=ubuntu -d=bionic
+-
+-# Portuguese
+-firefox-locale-pt +{lo=pt_BR|ml=true|kl=true} +d=bionic || firefox-esr-l10n-pt-br +{lo=pt_BR|ml=true|kl=true} +dp=debian || firefox-esr-l10n-pt-br +{lo=pt_BR|ml=true|kl=true} +dp=ubuntu -d=bionic
+-
+-# Russian
+-firefox-locale-ru +{lo=ru_RU|ml=true|kl=true} +d=bionic || firefox-esr-l10n-ru +{lo=ru_RU|ml=true|kl=true} +dp=debian || firefox-esr-l10n-ru +{lo=ru_RU|ml=true|kl=true} +dp=ubuntu -d=bionic
+-
+-# Indonesian
+-firefox-locale-id +{lo=id_ID|ml=true|kl=true} +d=bionic || firefox-esr-l10n-id +{lo=id_ID|ml=true|kl=true} +dp=debian || firefox-esr-l10n-id +{lo=id_ID|ml=true|kl=true} +dp=ubuntu -d=bionic
++# Chinese (Simplified)
++firefox-locale-zh-hans +d=bionic || firefox-esr-l10n-zh-cn +dp=debian || firefox-esr-l10n-zh-cn +dp=ubuntu -d=bionic
