@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Fcitx5 IM Verify
+Comment=Verify Fcitx5 + Chewing on login, log to /tmp/im.log
+Exec=/home/live/bin/im.sh --quiet
+Terminal=false
+StartupNotify=false
+OnlyShowIn=XFCE;GNOME;KDE;LXDE;LXQt;MATE;Cinnamon;Unity;
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5

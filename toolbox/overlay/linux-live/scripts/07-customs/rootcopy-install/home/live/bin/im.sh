@@ -7,6 +7,18 @@
 
 set -u
 
+# ─── 开机自启模式 (--quiet) ─────────────────────────────────────
+# 由 ~/.config/autostart/im.desktop 在每次登录时调用：
+# 不向终端输出任何消息，全部追加到日志文件（默认 /tmp/im.log，
+# 可用 IM_LOG_FILE 覆盖）。不带参数时保持原有终端输出行为。
+if [ "${1:-}" = "--quiet" ]; then
+  shift
+  LOG_FILE=${IM_LOG_FILE:-/tmp/im.log}
+  exec >>"$LOG_FILE" 2>&1
+  printf '=== im.sh --quiet started %s (log: %s) ===\n' \
+    "$(date '+%F %T')" "$LOG_FILE"
+fi
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
