@@ -2179,7 +2179,11 @@ build_live() {
         fi
 
         # Keep the mutable core database intact for subsequent builds.
-        EXPORT_ROOT=$(mktemp -d "${WORK_DIR}/status-export.XXXXXX") || return 1
+        # NOTE: aufs (MiniOS live host root) does not provide tmpfile/
+        # RENAME_WHITEOUT, so an overlay upper/work on aufs fails with
+        # "upper fs missing required features". Point the export tree at
+        # OVERLAY_FS_ROOT (an ext4/tmpfs dir) when set.
+        EXPORT_ROOT=$(mktemp -d "${OVERLAY_FS_ROOT:-${WORK_DIR}}/status-export.XXXXXX") || return 1
         CORE_SOURCE="${EXPORT_ROOT}/merged"
         mkdir -p "${EXPORT_ROOT}"/{upper,work,merged}
         mount -t overlay overlay -o "lowerdir=${INSTALL_DIR},upperdir=${EXPORT_ROOT}/upper,workdir=${EXPORT_ROOT}/work" "${CORE_SOURCE}" || {
@@ -3194,9 +3198,11 @@ build_initrd() {
 
     OVERLAYS="${WORK_DIR}/overlays"
     BUNDLES_DIR="${OVERLAYS}/bundles"
+    # upper/work live on OVERLAY_FS_ROOT when set (aufs host root cannot
+    # back an overlayfs upper); merged/bundles stay under ${WORK_DIR}.
     declare -A OVERLAY=(
-        [upper]="${OVERLAYS}/initrd/upper"
-        [work]="${OVERLAYS}/initrd/work"
+        [upper]="${OVERLAY_FS_ROOT:-${OVERLAYS}}/initrd/upper"
+        [work]="${OVERLAY_FS_ROOT:-${OVERLAYS}}/initrd/work"
         [merged]="${OVERLAYS}/initrd/merged"
     )
 
@@ -5596,9 +5602,10 @@ build_modules() {
                 fi
             fi
             # Prepare overlay mount points
+            # upper/work on OVERLAY_FS_ROOT (aufs-safe), merged stays local.
             declare -A OVERLAY=(
-                [upper]="${OVERLAYS}/${MODULE}/upper"
-                [work]="${OVERLAYS}/${MODULE}/work"
+                [upper]="${OVERLAY_FS_ROOT:-${OVERLAYS}}/${MODULE}/upper"
+                [work]="${OVERLAY_FS_ROOT:-${OVERLAYS}}/${MODULE}/work"
                 [merged]="${OVERLAYS}/${MODULE}/merged"
             )
             EXCLUDE_MODULE_FILE="${WORK_DIR}/squashfs-${MODULE}-exclude"

@@ -1031,7 +1031,11 @@ install_packages() {
         load_filter_mapping "${FILTER_MAPPING_FILE}"
     fi
 
-    if [ "${CHECK_ONLY}" = "false" ] && (${FORCE_UPDATE} || [ ! -e "/var/cache/apt/pkgcache.bin" ]); then
+    # pkgcache.bin can survive while the lists indexes were purged by
+    # apt_cache_cleanup, which leaves apt-cache with no candidates at all
+    # (e.g. aufs-ng-dkms/dkms unresolvable for a new kernel). Also update
+    # when no Packages index exists anymore.
+    if [ "${CHECK_ONLY}" = "false" ] && (${FORCE_UPDATE} || [ ! -e "/var/cache/apt/pkgcache.bin" ] || ! ls /var/lib/apt/lists/*Packages* >/dev/null 2>&1 ); then
         run_with_spinner "Updating package lists" \
             env DEBIAN_FRONTEND=noninteractive apt-get update -qq --allow-releaseinfo-change
     else
